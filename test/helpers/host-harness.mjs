@@ -257,7 +257,7 @@ export async function createHostHarness(t, { platform = 'linux', authenticate = 
       if (name === 'node:path' || name === 'node:crypto') return require(name)
       throw new Error(`Unexpected host import: ${name}`)
     },
-    process: { env: { BROWSER_USE_TOKEN: 'fixture-token', ...env }, platform, pid: 123, on() {}, stdout: { write: line => output.push(line) } },
+    process: { env: { BROWSER_USE_TOKEN: 'fixture-token', ...env }, platform, versions: { electron: '44.12.3' }, pid: 123, on() {}, stdout: { write: line => output.push(line) } },
     __dirname: '/fixture/host',
     console: { ...console, error: (...args) => output.push(args.join(' ')) }, URL, Buffer,
     setTimeout(callback, ms) { const id = {}; timeouts.set(id, { callback, ms }); return id },

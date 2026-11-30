@@ -746,6 +746,8 @@ test('host binds loopback, authenticates split frames and rejects extra control 
   assert.equal(h.responses.length, 0)
   h.connection.emit('data', 'token"}\n')
   assert.equal(h.response(0).ok, true)
+  assert.deepEqual(h.response(0).result, { pid: 123, electronVersion: '44.12.3' })
+  assert.equal(h.defaultSession.preload, undefined)
   const extra = h.socket()
   h.accept(extra)
   assert.equal(extra.destroyed, true)

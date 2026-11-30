@@ -4,7 +4,7 @@ import { getEventListeners } from 'node:events'
 import { createClientHarness } from './helpers/client-harness.mjs'
 
 const message = (id, op = 'state', conversationId = 'A') => ({ id, op, conversationId })
-const respond = (socket, id, result = {}) => socket.emit('data', JSON.stringify({ id, ok: true, result }) + '\n')
+const respond = (socket, id, result = id === 0 ? { electronVersion: '44.10.0' } : {}) => socket.emit('data', JSON.stringify({ id, ok: true, result }) + '\n')
 
 test('component configuration stays lazy and tool calls wait for host acknowledgement', async t => {
   const h = await createClientHarness(t)
@@ -162,6 +162,39 @@ test('failed authentication rejects callers and never sends page operations', as
   assert.equal(socket.destroyed, true)
   assert.equal(h.timers.size, 0)
 })
+
+for (const version of ['43.3.0', '44.9.99', '45.0.0', '44.11.6-beta.1', '44.11', undefined]) {
+  test(`startup rejects actual Electron ${version} before sending any work and permits a corrected restart`, async t => {
+    const h = await createClientHarness(t)
+    h.client.configureComponents(['basic'])
+    const rejected = assert.rejects(h.client.call('state', { conversationId: 'A' }), error => {
+      assert.equal(error.code, 'BROWSER_USE_ELECTRON_VERSION_MISMATCH')
+      assert.ok(error.message.includes('/test/electron'))
+      assert.ok(error.message.includes(version ?? '(unreported)'))
+      assert.match(error.message, /\^44\.10\.0/)
+      return true
+    })
+    const failed = await h.connect()
+    respond(failed, 0, { electronVersion: version })
+    await rejected
+    assert.deepEqual(failed.writes.map(item => item.op), ['hello'])
+    assert.ok(failed.destroyed)
+    assert.deepEqual(h.children[0].kills, ['SIGTERM'])
+
+    h.env.ELECTRON_PATH = '/fixed/electron'
+    const retry = h.client.call('state', { conversationId: 'A' })
+    const socket = await h.connect()
+    assert.equal(h.children[1].path, '/fixed/electron')
+    respond(socket, 0, { electronVersion: '44.11.6+build.1' })
+    await h.flush()
+    assert.equal(socket.writes.at(-1).op, 'components')
+    respond(socket, socket.writes.at(-1).id)
+    await h.flush()
+    assert.equal(socket.writes.at(-1).op, 'state')
+    respond(socket, socket.writes.at(-1).id, 'ok')
+    assert.equal(await retry, 'ok')
+  })
+}
 
 test('split and coalesced responses route by id, ignoring invalid and unknown frames', async t => {
   const h = await createClientHarness(t)

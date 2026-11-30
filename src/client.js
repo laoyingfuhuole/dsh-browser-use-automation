@@ -15,22 +15,43 @@ import { randomBytes } from 'node:crypto'
 import { connect } from 'node:net'
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyInstallation } from './integrity.js'
 
 const HOST_ENTRY = fileURLToPath(new URL('../host/main.cjs', import.meta.url))
+export const electronRange = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).dependencies.electron
 const READY_TIMEOUT_MS = 20_000
 const CALL_TIMEOUT_MS = 60_000
 const READY_OUTPUT_LIMIT = 64 * 1024
 
 /** 仅做文件系统检查，不启动程序；文件存在也不证明其架构/版本与包声明一致。 */
-function runnableFile(path) {
+function accessibleFile(path, mode) {
   try {
     if (!statSync(path).isFile()) return false
-    accessSync(path, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+    accessSync(path, mode)
     return true
   } catch { return false }
+}
+
+function runnableFile(path) {
+  return accessibleFile(path, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
+}
+
+// 插件声明采用 ^M.m.p（M >= 1）。只接受同一主版本的稳定版，构建标识不影响兼容性。
+function compatibleElectron(version) {
+  const floor = /^\^([1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(electronRange)
+  if (!floor) throw new Error(`Unsupported Electron dependency range in package.json: ${electronRange}`)
+  const actual = typeof version === 'string' && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i.exec(version)
+  if (!actual || actual[1] !== floor[1]) return false
+  if (actual[2] !== floor[2]) return Number(actual[2]) > Number(floor[2])
+  return Number(actual[3]) >= Number(floor[3])
+}
+
+function shellPath(path) {
+  // PowerShell doubles embedded quotes. POSIX shells close the literal and escape the quote.
+  const escaped = process.platform === 'win32' ? path.replace(/['‘’‚‛]/g, "'$&") : path.replaceAll("'", "'\\''")
+  return `'${escaped}'`
 }
 
 /**
@@ -40,16 +61,15 @@ function runnableFile(path) {
 export function inspectElectronRuntime() {
   const override = process.env.ELECTRON_PATH
   if (typeof override === 'string' && override.length > 0) {
-    return runnableFile(override)
-      ? { status: 'ready', source: 'ELECTRON_PATH', path: override, packages: [] }
-      : { status: 'invalid-override', source: 'ELECTRON_PATH', path: override, packages: [] }
+    const path = resolve(override)
+    return { status: runnableFile(path) ? 'ready' : 'invalid-override', source: 'ELECTRON_PATH', path, packages: [] }
   }
   const roots = new Map()
   try {
     const require = createRequire(import.meta.url)
     roots.set(dirname(require.resolve('electron')), 'package')
   } catch { /* 本包依赖不可解析时，继续查找明确的 profile 安装。 */ }
-  const profiles = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles')
+  const profiles = resolve(process.env.DSH_HOME || join(homedir(), '.dsh'), 'profiles')
   try {
     for (const name of readdirSync(profiles).sort()) {
       const root = join(profiles, name, 'node_modules', 'electron')
@@ -65,12 +85,28 @@ export function inspectElectronRuntime() {
     let relative = ''
     try { version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version ?? null } catch {}
     try { relative = readFileSync(join(root, 'path.txt'), 'utf8').trim() } catch {}
-    const candidates = [relative && join(root, 'dist', relative), join(root, 'dist', expected)].filter(Boolean)
+    const platformBinary = join(root, 'dist', expected)
+    const candidates = [relative && join(root, 'dist', relative), platformBinary].filter(Boolean)
     const path = candidates.find(runnableFile)
-    packages.push({ root, version, ready: !!path })
+    const installer = join(root, 'install.js')
+    const installScript = accessibleFile(installer, constants.R_OK) ? installer : null
+    let repairCommand = null
+    if (!path && compatibleElectron(version)) {
+      if (process.platform !== 'win32' && accessibleFile(platformBinary, constants.F_OK)) repairCommand = `chmod u+x ${shellPath(platformBinary)}`
+      else if (installScript) repairCommand = `node ${shellPath(installScript)}`
+    }
+    packages.push({ root, version, ready: !!path, installScript, repairCommand })
     if (path) return { status: 'ready', source, path, packages }
   }
   return { status: packages.length > 0 ? 'binary-missing' : 'package-missing', source: null, path: null, packages }
+}
+
+export function binaryRepairMessage(runtime) {
+  const pkg = runtime.packages.find(item => item.repairCommand) ?? runtime.packages[0]
+  const detail = `Electron npm package ${pkg.version ?? '(unknown version)'} at ${pkg.root} has no runnable executable.`
+  if (!pkg.repairCommand) return `${detail} Reinstall electron@${electronRange} using this DSH profile’s package manager to restore a compatible package and its installer.`
+  const shell = process.platform === 'win32' ? 'PowerShell' : 'your terminal'
+  return `${detail} To repair it, run in ${shell}:\n${pkg.repairCommand}`
 }
 
 /**
@@ -81,9 +117,9 @@ export function resolveElectronPath() {
   const runtime = inspectElectronRuntime()
   if (runtime.status === 'ready') return runtime.path
   const error = new Error(runtime.status === 'invalid-override'
-    ? 'dsh-browser-use-automation: ELECTRON_PATH must point to a runnable bare Electron file, not a directory or missing path. Correct or unset the override, then run npm run check:runtime.'
+    ? `dsh-browser-use-automation: ELECTRON_PATH (${runtime.path}) must point to a runnable bare Electron file. Correct or unset the override.`
     : runtime.status === 'binary-missing'
-      ? 'dsh-browser-use-automation: Electron npm package exists but its executable is missing or not runnable (dist/path.txt). Run npm run check:runtime for the exact package path and approved repair steps; re-installing an already present npm package alone may not download its binary.'
+      ? `dsh-browser-use-automation: ${binaryRepairMessage(runtime)}`
       : 'dsh-browser-use-automation: no Electron package or executable found. Install the declared Electron dependency using this DSH profile’s package manager, or set ELECTRON_PATH to a runnable bare Electron executable. Run npm run check:runtime for details.')
   error.code = runtime.status === 'invalid-override' ? 'BROWSER_USE_ELECTRON_PATH_INVALID'
     : runtime.status === 'binary-missing' ? 'BROWSER_USE_ELECTRON_BINARY_MISSING' : 'BROWSER_USE_ELECTRON_PACKAGE_MISSING'
@@ -303,7 +339,13 @@ export class HostClient {
     await waitForEvent(socket, 'connect', () => true, signal, 5000, 'browser host connection timed out')
     signal.throwIfAborted()
     // id 0 留给认证；普通操作从 1 开始。认证也使用同一套请求清理逻辑。
-    await this.request({ id: 0, op: 'hello', token }, 5000, signal)
+    const hello = await this.request({ id: 0, op: 'hello', token }, 5000, signal)
+    if (!compatibleElectron(hello?.electronVersion)) {
+      const actual = typeof hello?.electronVersion === 'string' && hello.electronVersion ? hello.electronVersion : '(unreported)'
+      const error = new Error(`dsh-browser-use-automation: Electron at ${electron} reported version ${actual}. This plugin requires ${electronRange}. Install a compatible Electron in the DSH profile or correct ELECTRON_PATH.`)
+      error.code = 'BROWSER_USE_ELECTRON_VERSION_MISMATCH'
+      throw error
+    }
     await this.syncComponents(signal)
     signal.throwIfAborted()
   }

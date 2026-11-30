@@ -41,11 +41,15 @@ export async function createClientHarness(t) {
     } },
     'node:fs': {
       accessSync() {}, constants: { F_OK: 0, X_OK: 1 }, existsSync() { return false },
-      readFileSync() { throw new Error('Unexpected filesystem read') }, readdirSync() { return [] },
+      readFileSync(path, encoding) {
+        assert.equal(path.href, new URL('../../package.json', import.meta.url).href)
+        return readFileSync(path, encoding)
+      },
+      readdirSync() { return [] },
       statSync() { return { isFile: () => true } },
     },
     'node:os': { homedir: () => '/test/home' },
-    'node:path': { dirname: () => '/test', join: (...parts) => parts.join('/') },
+    'node:path': { dirname: () => '/test', join: (...parts) => parts.join('/'), resolve: (...parts) => parts.join('/') },
     'node:url': { fileURLToPath: () => '/test/host/main.cjs' },
     './integrity.js': { verifyInstallation() {} },
   }
@@ -84,7 +88,7 @@ export async function createClientHarness(t) {
     async ready() {
       const starting = client.ensureStarted()
       const socket = await this.connect()
-      socket.emit('data', '{"id":0,"ok":true,"result":{"pid":1}}\n')
+      socket.emit('data', '{"id":0,"ok":true,"result":{"pid":1,"electronVersion":"44.11.6"}}\n')
       await starting
       return socket
     },

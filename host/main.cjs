@@ -1508,7 +1508,11 @@ function createConversation(conversationId) {
     assertLive()
     if (SESSION_MODE === 'shared') {
       browserSession = session.defaultSession
-      sessionUsed = true
+      if (!sessionUsed) {
+        // 版本握手成功后、创建第一个网页前再调用与 Electron 版本相关的 preload API。
+        installNativeSession(browserSession, nativeControllers)
+        sessionUsed = true
+      }
     } else {
       // A unique non-persistent partition is never reused, even while clearing it asynchronously.
       browserSession = session.fromPartition(`dsh-browser-isolated-${windowNumber}`, { cache: false })
@@ -1830,7 +1834,7 @@ function onConnection(connection) {
       socket = connection
       endHandshake()
       for (const other of handshakes) other.destroy()
-      send({ id: 0, ok: true, result: { pid: process.pid } })
+      send({ id: 0, ok: true, result: { pid: process.pid, electronVersion: process.versions.electron } })
     }
   })
   connection.on('error', () => connection.destroy())
@@ -1856,7 +1860,6 @@ async function start() {
   installNativeIPC(ipcMain, nativeControllers)
   if (SESSION_MODE === 'shared') {
     session.defaultSession.on('will-download', handleDownload)
-    installNativeSession(session.defaultSession, nativeControllers)
   }
   if (HIDE_DOCK) app.dock?.hide()
   updateDockMenu()
