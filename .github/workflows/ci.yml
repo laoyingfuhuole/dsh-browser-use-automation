@@ -74,12 +74,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/browser-release"
           archive=$(npm pack --pack-destination "$RUNNER_TEMP/browser-release" --ignore-scripts --silent)
           tar -xzf "$RUNNER_TEMP/browser-release/$archive" -C "$RUNNER_TEMP/browser-release"
-          electron_range=$(node -p "require('./package.json').dependencies.electron")
-          npm install --prefix "$RUNNER_TEMP/browser-release" --no-save --package-lock=false "electron@$electron_range"
-          # Electron 44 ships no postinstall hook: the binary must be fetched explicitly.
-          node "$RUNNER_TEMP/browser-release/node_modules/electron/install.js"
-          test -f "$RUNNER_TEMP/browser-release/node_modules/electron/path.txt"
-          node scripts/smoke-packed-electron.mjs "$RUNNER_TEMP/browser-release/package"
+          npm install --prefix "$RUNNER_TEMP/browser-release/package" --omit=dev --legacy-peer-deps --ignore-scripts --package-lock=false
+          # DSH's signed runtime must also work without third-party native addons.
+          node --no-addons scripts/smoke-packed-electron.mjs "$RUNNER_TEMP/browser-release/package"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'laoyingfuhuole/dsh-browser-use-automation'
         with:
@@ -87,10 +84,36 @@ jobs:
           path: ${{ runner.temp }}/browser-release/*.tgz
           if-no-files-found: error
 
+  windows-runtime:
+    name: Managed Electron startup and repair (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Install from the pack and verify in a temporary DSH home
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'browser-release'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $archive = npm pack --pack-destination $dir --ignore-scripts --silent
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar -xzf (Join-Path $dir $archive) -C $dir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $package = Join-Path $dir 'package'
+          npm install --prefix $package --omit=dev --legacy-peer-deps --ignore-scripts --package-lock=false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # DSH's signed runtime must also work without third-party native addons.
+          node --no-addons scripts/smoke-packed-electron.mjs $package --managed-only
+
   attest-release:
     name: Attest tested release tarball
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'laoyingfuhuole/dsh-browser-use-automation'
-    needs: [test, package, packed-electron]
+    needs: [test, package, packed-electron, windows-runtime]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -4,10 +4,11 @@
 
 ## 当前版本
 
-`v0.8.1` 会在首次打开网页前核对 Electron 的实际版本。已安装兼容的 Electron 包但缺少浏览器程序时，工具报错会直接给出本机的修复命令。
+当前版本 `v0.9.0` 将 Electron 保存在 DSH 独立目录。需要安装或修复时，在对话里选择「安装并继续」，插件会在就绪后执行原操作。
 
 ## 功能迭代
 
+- `v0.9.0` 将 Electron 运行时移出插件依赖树。宿主启动时检查资源并校验实际版本，后续工具调用共用已验证的进程。
 - `v0.8.1` 在宿主启动握手中校验 Electron 版本，包括通过 `ELECTRON_PATH` 指定的程序。启动报错与只读诊断共用同一条本机修复命令，Windows 用户可直接在 PowerShell 中执行。
 - `v0.8.0` 支持手动输入网址、前进、后退、刷新，以及创建、切换和关闭标签。模型可用 `browser_use_tabs` 查看各页，并用 `tabId` 指定页面。
 
@@ -211,7 +212,7 @@ fast 遇到目标被移除、焦点变化、取消或 CDP 失败时停止后续�
 dsh plugin add dsh-browser-use-automation
 ```
 
-首次工具调用时才启动浏览器；Electron 依赖随包声明，由 DSH profile 的包管理器负责安装。
+首次工具调用时才准备浏览器。独立安装支持 macOS、Windows 和 Linux 的 x64、arm64，固定使用 Electron 44.11.6。
 
 开发/调试时也可以改用本仓库源码，把项目加入 DSH profile 的依赖和 bundles：
 
@@ -231,21 +232,20 @@ dsh plugin add dsh-browser-use-automation
 
 重新安装 profile 依赖、重启 DSH，确认 `browser_use_*` 工具出现。[Bundle patch](cordis.patch.yml) 只添加一个插件行；浏览器在首次工具调用时启动。本插件与 DSH 官方浏览器后端注册服务及 Playwright MCP 提供方属于不同实现；只应按各自集成方式选择启用的浏览器后端。
 
-Electron 查找顺序：`ELECTRON_PATH` → 本包依赖 → `$DSH_HOME/profiles/*/node_modules/electron/dist`（`DSH_HOME` 默认为 `~/.dsh`）。显式覆盖路径无效时会报错，不悄悄使用其他程序。查找只读取文件，不触发下载；npm 包存在不代表 Electron 二进制已经就绪。
+默认将 Electron 安装到 `$DSH_HOME/browser-use/runtimes/<版本>/<平台>-<架构>/`（`DSH_HOME` 默认为 `~/.dsh`）。从旧版升级后，首次使用会准备一份独立运行时。插件市场可以重建 profile 的 `node_modules`，后续启动仍能复用这份运行时。
 
-从插件目录运行只读预检：
+缺少独立运行时或资源时，当前对话会显示版本、下载地址和安装目录。卡片同时提示是否发现本机缓存。选择「安装并继续」后优先复用本机 Electron 下载缓存，缓存缺失或损坏时才下载。插件按发行包内固定的 SHA-256 校验压缩包，在临时目录解压，完成后才启用。拒绝或取消会结束本次调用。默认从 Electron 官方 GitHub Release 下载，使用镜像时可显式设置 HTTPS 的 `ELECTRON_MIRROR` 和镜像要求的 `ELECTRON_CUSTOM_DIR`。
+
+已设置 `ELECTRON_PATH` 的用户可以继续使用兼容的裸 Electron 可执行文件。如果路径无效或握手报告版本不符，授权后本次宿主改用独立运行时。插件保留原环境变量，后续启动仍优先检查它。
+
+同一个 Electron 宿主只在启动时核对一次磁盘资源和握手返回的实际版本。新对话和新标签都可复用已启动的宿主。在 macOS 上，隐藏窗口或点红色关闭按钮后也能继续复用。退出 Electron、重载插件或连接断开后，下次调用会重新检查。启动完成后才发送原始页面操作。
+
+从插件目录可运行只读诊断。JSON 的 `interactiveStatus` 给出对话工具是否需要安装确认，`source` 标识已找到的程序来源。诊断也保留旧版 npm 安装的检查和手动修复提示。
 
 ```bash
 npm run check:runtime
 npm run check:runtime -- --json
 ```
-
-预检只读取文件。浏览器宿主每次启动时会通过握手返回 `process.versions.electron`。如果实际版本超出 `package.json` 声明的 `^44.10.0`，工具会在打开网页前报告可执行文件路径、实际版本和要求范围。同一宿主内的后续操作复用这次检查。
-
-如果兼容的 npm 包已安装，但可执行文件缺失，工具报错和预检都会给出可直接复制的 `node` 命令，指向本机该包的 `install.js` 绝对路径。在 macOS 或 Linux 上，若程序文件仅缺少执行权限，提示会给出恢复权限的命令。包或安装器缺失时，请使用当前 DSH profile 的包管理器恢复依赖。
-
-这条修复命令可能联网，预检不会替你执行。`npm --registry` 仅控制 npm 包源，不保证 Electron 下载源也改变；需要二进制镜像时显式配置并核验 `ELECTRON_MIRROR`。不要用低版本缓存、伪装脚本或替换安装目录下的 `electron.exe` 作为正式修复。
-
 
 可选插件配置：`width`（默认 1400）、`height`（900）、`screenshotDir`（默认 `$DSH_HOME/browser-use/screenshots`）。旧版 `quiet` 配置会被忽略；始终默认在后台运行。仅需独立数据目录时，启动前设置 `BROWSER_USE_USER_DATA_DIR` 为绝对路径；不设置则沿用旧目录，设置新路径不会自动搬迁旧登录数据。
 
@@ -253,7 +253,7 @@ npm run check:runtime -- --json
 
 在市场中核对 npm 包名 **`dsh-browser-use-automation`** 及仓库来源 **`laoyingfuhuole/dsh-browser-use-automation`**，不要安装其他作者的同名包。
 
-- 从正确仓库条目安装后，由 dshmarket 的“更新”按钮检查远端版本、选择提交、执行完整安装并管理插件重载。无需额外运行本项目命令行脚本，插件也不自行下载安装、修改 profile 或强制重启；多组件 bundle 更新可能重建核心并丢失当前页面现场，先结束任务。
+- 从正确仓库条目安装后，由 dshmarket 的“更新”按钮检查远端版本、选择提交、执行完整安装并管理插件重载。无需额外运行本项目命令行脚本，插件本身的版本更新由市场管理；多组件 bundle 更新可能重建核心并丢失当前页面现场，先结束任务。
 - `file:` / `link:` 开发目录与市场在线来源不同，改源码或本地版本号不能让远端出现更新。想使用市场更新，应在确认停止当前任务后，通过市场切换/恢复到正确 GitHub 条目；恢复不可用时按市场提示移除开发安装并重新安装，不要停留在 `file:` 开发安装。
 - 更新状态以市场结果为准：`applied` 表示已应用，`restart-required` 等状态需按桌面程序提示处理；不要将下载完成或文件版本一致视为进程已经重载。更新卸载可能关闭正在运行的浏览器窗口，应先结束或确认放弃当前页面现场，不能无感更新活跃对话。
 - 清单文件 [integrity.json](integrity.json) 随仓库与发布包分发。插件加载以及启动新 host 前自动检查发布文件的 SHA-256；缺文件、版本不符、旧 host 混装会明确拒绝运行，要求通过市场完整重装并重载。不会自动关闭现有窗口或覆盖市场正在安装的文件。
@@ -320,7 +320,7 @@ npm test -- --test-name-pattern="startup|cancel"
 - **组件启停**：同包 exports、tool 分组唯一归属、共享客户端、首次/运行中能力配置同步、工具/提示卸载、取消待审操作、禁用后 host 拒绝下载/旧调用及核心级联依赖。另在临时 profile 副本使用官方 Cordis 4.1.0 / loader 1.1.0 验证六行加载、单组开关、核心级联和重新注册；真实 Electron 验证运行中切换不换 PID、不丢其他页面。未操作正在运行的真实插件页开关，界面外观/HMR及市场迁移仍待验收。
 - **安装完整性**：在独立临时包中检查运行文件改动/缺失、清单变更、非法清单和版本混装；运行时校验只阻断执行文件，发布校验仍覆盖完整包。
 
-[CI 工作流](.github/workflows/ci.yml) 在 push、pull request 和手动触发时，对 Ubuntu/Windows/macOS × Node 22.23.5/24 运行隔离回归、语法检查、发布清单和安装自检，另检查 npm 打包内容。独立 macOS 作业为打包产物安装 Electron（Electron 44 起没有 postinstall，需显式运行 `node node_modules/electron/install.js` 下载二进制），在临时资料目录和本地测试页上验证地址栏导航、标签切换、后台截图与点击、POST 新标签、快照脱敏、共享/隔离登录状态、弹框和下载。设置 `DSH_TEST_FOREGROUND=1` 运行打包测试时，还会短暂显示测试窗口，检查快捷键和实际键盘焦点。不启动 DSH，也不验证 DSH 反问卡片。CI 不自动生成清单；修改发布文件后要主动运行 `npm run prepare:release`。
+[CI 工作流](.github/workflows/ci.yml) 在 push、pull request 和手动触发时，对 Ubuntu/Windows/macOS × Node 22.23.5/24 运行隔离回归、语法检查、发布清单和安装自检，另检查 npm 打包内容。Windows 作业从打包产物验证安装、资源修复和重启。macOS 作业验证缺失资源的修复、宿主热复用和冷启动复用，在临时资料目录和本地测试页上验证地址栏导航、标签切换、后台截图与点击、POST 新标签、快照脱敏、共享/隔离登录状态、弹框和下载。设置 `DSH_TEST_FOREGROUND=1` 运行打包测试时，还会短暂显示测试窗口，检查快捷键和实际键盘焦点。不启动 DSH，也不验证 DSH 反问卡片。CI 不自动生成清单；修改发布文件后要主动运行 `npm run prepare:release`。
 
 这些开发测试、启动器和工作流不进入插件发布文件列表；`npm test` 和 `npm run check:syntax` 仅在源码 checkout 中可用，市场安装用户无需运行。尚需另行进行真实 DSH 双对话、Electron 导航/输入、Windows 任务栏/多屏及 Linux 实机验收。模拟环境中的跨平台绿灯不等同实机兼容性认证。
 

@@ -12,7 +12,7 @@ export async function createClientHarness(t) {
   const timers = new Map()
   const env = { ELECTRON_PATH: '/test/electron', ELECTRON_RUN_AS_NODE: '1' }
   const context = vm.createContext({
-    process: { env, platform: 'linux' }, Buffer, AbortController, URL,
+    process: { env, platform: 'linux' }, Buffer, AbortController, AbortSignal, URL,
     setTimeout(callback) { const token = {}; timers.set(token, callback); return token },
     clearTimeout(token) { timers.delete(token) },
   })
@@ -51,6 +51,11 @@ export async function createClientHarness(t) {
     'node:os': { homedir: () => '/test/home' },
     'node:path': { dirname: () => '/test', join: (...parts) => parts.join('/'), resolve: (...parts) => parts.join('/') },
     'node:url': { fileURLToPath: () => '/test/host/main.cjs' },
+    './runtime.js': {
+      electronRange: '^44.10.0', managedVersion: '44.11.6', findManagedRuntime: () => null,
+      runtimeInstallPlan: () => ({ version: '44.11.6', root: '/managed', url: 'https://example.test/electron.zip', cachedFiles: [] }),
+      installManagedRuntime: async () => '/managed/electron',
+    },
     './integrity.js': { verifyInstallation() {} },
   }
   const module = new vm.SourceTextModule(source, {

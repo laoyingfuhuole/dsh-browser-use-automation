@@ -4,6 +4,8 @@ import vm from 'node:vm'
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { BrowserCore } from '../src/core.js'
+import { createClientHarness } from './helpers/client-harness.mjs'
 import { createHostHarness } from './helpers/host-harness.mjs'
 import { componentPrompts } from '../src/prompts.js'
 
@@ -29,7 +31,7 @@ async function fixture(t, { failAt, ask } = {}) {
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const definitions = new Map()
   const calls = []
-  const client = { async call(op, payload, signal) { calls.push({ op, payload, signal }); return client.result }, result: {} }
+  const client = { isReady: () => false, async call(op, payload, signal) { calls.push({ op, payload, signal }); return client.result }, result: {} }
   const context = vm.createContext({ Buffer, AbortSignal })
   const url = new URL('../src/tools.js', import.meta.url)
   const module = new vm.SourceTextModule(readFileSync(url, 'utf8'), { context, identifier: url.href })
@@ -504,4 +506,62 @@ test('snapshot renderer preserves refs and clearly reports empty or truncated re
   const text = format({ url: 'https://example.test/', title: 'Page', elements: [{ ref: 151, kind: 'button', label: 'Submit', selector: '#submit' }], truncated: true })
   assert.match(text, /\[151\] button "Submit" \{#submit\}/)
   assert.match(text, /truncated at 150 elements/)
+})
+
+test('runtime approval belongs to the initiating conversation and works with webpage requests disabled', async t => {
+  let reply
+  let cachedFiles = []
+  const h = await fixture(t, { ask: async ({ questions: [question], agent, signal }) => {
+    assert.equal(agent, h.exec.agent)
+    assert.equal(signal, h.exec.signal)
+    assert.equal(question.intent.approve, '安装并继续')
+    assert.ok(question.detail.includes(cachedFiles.length ? '已找到本机缓存' : '未找到本机缓存'))
+    assert.match(question.detail, /https:\/\/example.test\/electron.zip/)
+    assert.match(question.detail, /runtime-dir/)
+    return { answers: [{ id: question.id, ...reply }] }
+  } })
+  h.register({ approvalSignal: () => undefined })
+  h.client.call = (_op, _payload, signal, approve) => approve({ version: '44.11.6', url: 'https://example.test/electron.zip', root: 'runtime-dir', cachedFiles }, 'missing', signal)
+  const run = () => h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec)
+  reply = { selected: ['安装并继续'] }
+  assert.equal(await run(), true)
+  cachedFiles = ['cached.zip']
+  for (reply of [{ selected: ['拒绝'] }, { selected: [], custom: '安装并继续' }, { selected: ['安装并继续'], custom: 'yes' }]) assert.equal(await run(), false)
+})
+
+test('missing question service cannot authorize a runtime install', async t => {
+  const h = await fixture(t)
+  h.register()
+  h.client.call = (_op, _payload, signal, approve) => approve({ cachedFiles: [] }, 'missing', signal)
+  await assert.rejects(h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec), /userQuestions service is unavailable/)
+})
+
+test('registered tabs tool completes its original action through the component lease after one DSH approval', async t => {
+  let questionsAsked = 0
+  const h = await fixture(t, { ask: async ({ questions: [question], agent }) => {
+    assert.equal(agent.id, 'trusted-chat')
+    questionsAsked++
+    return { answers: [{ id: question.id, selected: [question.intent.approve] }] }
+  } })
+  const host = await createClientHarness(t)
+  delete host.env.ELECTRON_PATH
+  const core = new BrowserCore({}, host.client)
+  const lease = core.mount('basic')
+  t.after(() => core.dispose())
+  Object.assign(h.client, lease)
+  h.register({ names: ['browser_use_tabs'], signal: lease.signal, approvalSignal: () => undefined })
+  const pending = h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec)
+  await host.flush()
+  const socket = await host.connect()
+  function answer(id, result) { socket.emit('data', JSON.stringify({ id, ok: true, result }) + '\n') }
+  answer(0, { electronVersion: '44.11.6' })
+  await host.flush()
+  answer(socket.writes.at(-1).id, {})
+  await host.flush()
+  assert.deepEqual(socket.writes.map(frame => frame.op), ['hello', 'components', 'tabs'])
+  const command = socket.writes.at(-1)
+  assert.deepEqual([command.component, command.conversationId, command.action], ['basic', 'trusted-chat', 'new'])
+  answer(command.id, { activeTabId: 'first' })
+  assert.equal((await pending).activeTabId, 'first')
+  assert.equal(questionsAsked, 1)
 })

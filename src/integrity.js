@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 const root = new URL('../', import.meta.url)
 const manifestUrl = new URL('integrity.json', root)
 const RUNTIME_FILES = new Set([
-  'package.json', 'index.js', 'src/client.js', 'src/tools.js', 'src/integrity.js',
+  'package.json', 'index.js', 'src/client.js', 'src/runtime.js', 'src/tools.js', 'src/integrity.js',
   'src/core.js', 'src/component.js', 'src/components.json', 'src/prompts.js',
   'src/basic.js', 'src/read.js', 'src/files.js', 'src/requests.js', 'src/eval.js',
   'host/toolbar.html', 'host/toolbar.css', 'host/toolbar.js', 'host/toolbar-preload.cjs',

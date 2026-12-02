@@ -4,18 +4,19 @@ import { connect } from 'node:net'
 import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const [directory] = process.argv.slice(2)
-if (!directory || process.argv.length !== 3) throw new Error('Usage: node scripts/smoke-packed-electron.mjs <extracted-package-directory>')
+const [directory, mode] = process.argv.slice(2)
+if (!directory || process.argv.length > 4 || (mode && mode !== '--managed-only')) throw new Error('Usage: node scripts/smoke-packed-electron.mjs <extracted-package-directory> [--managed-only]')
 const { verifyInstallation } = await import(pathToFileURL(resolve(directory, 'src/integrity.js')).href)
+const { runtimeInstallPlan } = await import(pathToFileURL(resolve(directory, 'src/runtime.js')).href)
 const { HostClient, resolveElectronPath } = await import(pathToFileURL(resolve(directory, 'src/client.js')).href)
 verifyInstallation()
-const electron = resolveElectronPath()
+let electron
 const root = await mkdtemp(join(tmpdir(), 'browser-use-packed-smoke-'))
 const fixture = 'fixture download\n'
 const submissions = []
@@ -66,6 +67,51 @@ async function until(check) {
     await delay(50)
   } while (Date.now() < deadline)
   throw new Error('timed out waiting for Electron smoke-test state')
+}
+
+async function checkManagedRuntime() {
+  delete process.env.ELECTRON_PATH
+  Object.assign(process.env, { DSH_HOME: root, BROWSER_USE_USER_DATA_DIR: join(root, 'bootstrap-profile'),
+    BROWSER_USE_HIDE_DOCK: '1', BROWSER_USE_KEEP_DOCK: '0' })
+  let approvals = 0
+  const approve = async plan => {
+    approvals++
+    assert.ok(plan.root.startsWith(join(root, 'browser-use', 'runtimes')))
+    return true
+  }
+  async function run(check) {
+    const client = new HostClient()
+    try {
+      const tabs = (action = 'list') => client.call('tabs', { conversationId: 'bootstrap', action }, undefined, approve)
+      assert.equal((await tabs('new')).tabs.length, 1)
+      await check(tabs)
+    } finally {
+      const exited = client.child && once(client.child, 'exit')
+      client.dispose()
+      if (exited) await exited
+    }
+  }
+  let original
+  await run(async tabs => {
+    original = resolveElectronPath()
+    assert.equal(approvals, 1)
+    // Remove a distribution resource in our temporary install while this host is alive.
+    const { root: runtimeRoot } = runtimeInstallPlan()
+    const [generation] = original.slice(runtimeRoot.length + 1).split(/[\\/]/)
+    await unlink(join(runtimeRoot, generation, 'dist', 'LICENSES.chromium.html'))
+    await tabs()
+    assert.equal(approvals, 1)
+  })
+  await run(async () => {
+    assert.equal(approvals, 2)
+    electron = resolveElectronPath()
+    assert.notEqual(electron, original)
+  })
+  await run(async () => {
+    assert.equal(approvals, 2)
+    assert.equal(resolveElectronPath(), electron)
+  })
+  console.log('PASS: managed Electron installation, hot reuse, approved resource repair and cold restart')
 }
 
 async function smoke(mode, url) {
@@ -314,9 +360,12 @@ try {
   server.listen(0, '127.0.0.1')
   await listening
   const url = `http://127.0.0.1:${server.address().port}/`
-  await smoke('shared', url)
-  await smoke('isolated', url)
-  await checkToolbar(url)
+  await checkManagedRuntime()
+  if (mode !== '--managed-only') {
+    await smoke('shared', url)
+    await smoke('isolated', url)
+    await checkToolbar(url)
+  }
 } finally {
   server.closeAllConnections()
   server.close()

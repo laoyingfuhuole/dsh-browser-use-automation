@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 function fixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'browser-runtime-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  for (const file of ['package.json', 'src/client.js', 'src/integrity.js', 'scripts/check-runtime.mjs']) {
+  for (const file of ['package.json', 'src/client.js', 'src/runtime.js', 'src/integrity.js', 'scripts/check-runtime.mjs']) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     copyFileSync(new URL('../' + file, import.meta.url), join(root, file))
   }

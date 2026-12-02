@@ -360,3 +360,87 @@ test('old startup failure cannot dispose the new lifecycle', async t => {
   assert.equal(h.client.socket, fresh)
   assert.equal(fresh.destroyed, false)
 })
+
+test('cold concurrent calls share one approval and install, and each action runs exactly once', async t => {
+  const h = await createClientHarness(t)
+  delete h.env.ELECTRON_PATH
+  let asks = 0
+  let allow
+  const approve = () => { asks++; return new Promise(resolve => { allow = resolve }) }
+  const a = h.client.call('click', { conversationId: 'A' }, undefined, approve)
+  const b = h.client.call('state', { conversationId: 'B' }, undefined, approve)
+  assert.equal(asks, 1)
+  assert.equal(h.children.length, 0)
+  assert.equal(h.client.isReady(), false)
+  allow(true)
+  await h.flush()
+  assert.equal(h.children.length, 1)
+  assert.equal(h.children[0].path, '/managed/electron')
+  const socket = await h.connect()
+  respond(socket, 0, { electronVersion: '44.11.6' })
+  await h.flush()
+  assert.deepEqual(socket.writes.map(frame => frame.op), ['hello', 'click', 'state'])
+  respond(socket, 1)
+  respond(socket, 2)
+  await Promise.all([a, b])
+  assert.equal(h.client.isReady(), true)
+  const hot = h.client.call('state', { conversationId: 'C' }, undefined, approve)
+  await h.flush()
+  respond(socket, 3)
+  await hot
+  assert.equal(asks, 1)
+  assert.equal(h.children.length, 1)
+})
+
+test('denial, a late approval after cancellation, and disposal while waiting never spawn a host', async t => {
+  const h = await createClientHarness(t)
+  delete h.env.ELECTRON_PATH
+  await assert.rejects(h.client.call('click', { conversationId: 'A' }, undefined, () => false), /拒绝/)
+  for (const dispose of [false, true]) {
+    const controller = new AbortController()
+    let allow
+    const pending = h.client.call('click', { conversationId: 'A' }, controller.signal, () => new Promise(resolve => { allow = resolve }))
+    const rejected = assert.rejects(pending)
+    if (dispose) h.client.dispose()
+    else controller.abort()
+    allow(true)
+    await rejected
+    await h.flush()
+    assert.equal(h.children.length, 0)
+  }
+})
+
+test('version mismatch can switch to an approved runtime once before any page command', async t => {
+  const h = await createClientHarness(t)
+  const reasons = []
+  const pending = h.client.call('click', { conversationId: 'A' }, undefined, (_plan, reason) => { reasons.push(reason); return true })
+  const first = await h.connect()
+  respond(first, 0, { electronVersion: '43.3.0' })
+  await h.flush()
+  assert.equal(reasons.length, 0)
+  h.children[0].emit('exit', 0)
+  await h.flush()
+  assert.match(reasons[0], /43\.3\.0/)
+  assert.deepEqual(first.writes.map(frame => frame.op), ['hello'])
+  assert.equal(first.destroyed, true)
+  assert.equal(h.env.ELECTRON_PATH, '/test/electron')
+  const replacement = await h.connect()
+  respond(replacement, 0, { electronVersion: '44.11.6' })
+  await h.flush()
+  assert.deepEqual(replacement.writes.map(frame => frame.op), ['hello', 'click'])
+  respond(replacement, 1)
+  await pending
+})
+
+test('a replacement host reporting a different compatible build fails without a second installation prompt', async t => {
+  const h = await createClientHarness(t)
+  delete h.env.ELECTRON_PATH
+  let asks = 0
+  const rejected = assert.rejects(h.client.call('click', { conversationId: 'A' }, undefined, () => { asks++; return true }), /requires 44\.11\.6/)
+  await h.flush()
+  const socket = await h.connect()
+  respond(socket, 0, { electronVersion: '44.10.0' })
+  await rejected
+  assert.equal(asks, 1)
+  assert.deepEqual(socket.writes.map(frame => frame.op), ['hello'])
+})

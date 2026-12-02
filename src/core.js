@@ -18,9 +18,10 @@ export class BrowserCore {
     const controller = new AbortController()
     const lease = {
       signal: controller.signal,
-      call: (op, payload, signal) => {
+      isReady: () => this.client.isReady(),
+      call: (op, payload, signal, approveInstall) => {
         if (controller.signal.aborted) return Promise.reject(controller.signal.reason)
-        return this.client.call(op, { ...payload, component: group }, AbortSignal.any([controller.signal, ...signal ? [signal] : []]))
+        return this.client.call(op, { ...payload, component: group }, AbortSignal.any([controller.signal, ...signal ? [signal] : []]), approveInstall)
       },
       dispose: () => {
         if (this.leases.get(group) !== lease) return

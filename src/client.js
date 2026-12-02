@@ -19,8 +19,10 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyInstallation } from './integrity.js'
 
+import { electronRange, managedVersion, findManagedRuntime, runtimeInstallPlan, installManagedRuntime } from './runtime.js'
+
+export { electronRange }
 const HOST_ENTRY = fileURLToPath(new URL('../host/main.cjs', import.meta.url))
-export const electronRange = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).dependencies.electron
 const READY_TIMEOUT_MS = 20_000
 const CALL_TIMEOUT_MS = 60_000
 const READY_OUTPUT_LIMIT = 64 * 1024
@@ -58,12 +60,15 @@ function shellPath(path) {
  * 读取 Electron 安装状态，不触发下载或安装脚本。返回值可供维护命令使用，
  * 不把“npm 包存在”误当作“Electron 可执行文件就绪”。实际可运行性由启动握手验证。
  */
-export function inspectElectronRuntime() {
+export function inspectElectronRuntime({ legacy = true } = {}) {
   const override = process.env.ELECTRON_PATH
   if (typeof override === 'string' && override.length > 0) {
     const path = resolve(override)
     return { status: runnableFile(path) ? 'ready' : 'invalid-override', source: 'ELECTRON_PATH', path, packages: [] }
   }
+  const managed = findManagedRuntime()
+  if (managed) return { status: 'ready', source: 'managed', path: managed, packages: [] }
+  if (!legacy) return { status: 'managed-missing', source: null, path: null, packages: [] }
   const roots = new Map()
   try {
     const require = createRequire(import.meta.url)
@@ -113,14 +118,13 @@ export function binaryRepairMessage(runtime) {
  * 保留原调用入口；失败时明确区分覆盖路径无效、包缺失和依赖安装产物缺失。
  * 诊断命令只读取状态，修复由用户/市场审批后执行，不私自下载、换镜像或改 profile。
  */
-export function resolveElectronPath() {
-  const runtime = inspectElectronRuntime()
+export function resolveElectronPath(runtime = inspectElectronRuntime()) {
   if (runtime.status === 'ready') return runtime.path
   const error = new Error(runtime.status === 'invalid-override'
     ? `dsh-browser-use-automation: ELECTRON_PATH (${runtime.path}) must point to a runnable bare Electron file. Correct or unset the override.`
     : runtime.status === 'binary-missing'
       ? `dsh-browser-use-automation: ${binaryRepairMessage(runtime)}`
-      : 'dsh-browser-use-automation: no Electron package or executable found. Install the declared Electron dependency using this DSH profile’s package manager, or set ELECTRON_PATH to a runnable bare Electron executable. Run npm run check:runtime for details.')
+      : 'dsh-browser-use-automation: no Electron package or executable found. Use a browser tool in DSH to approve installation of the managed runtime, or set ELECTRON_PATH to a runnable bare Electron executable. Run npm run check:runtime for details.')
   error.code = runtime.status === 'invalid-override' ? 'BROWSER_USE_ELECTRON_PATH_INVALID'
     : runtime.status === 'binary-missing' ? 'BROWSER_USE_ELECTRON_BINARY_MISSING' : 'BROWSER_USE_ELECTRON_PACKAGE_MISSING'
   error.runtime = runtime
@@ -194,6 +198,10 @@ export class HostClient {
     this.appliedComponentRevision = -1
   }
 
+  isReady() {
+    return this.starting === null && this.socket !== null && !this.socket.destroyed
+  }
+
   configureComponents(components) {
     this.options.components = [...components]
     this.componentRevision++
@@ -224,9 +232,10 @@ export class HostClient {
    * @param {string} op host 操作名，与工具名不同，例如 navigate。
    * @param {{conversationId: string} & Record<string, unknown>} payload 对话 ID 与操作参数。
    * @param {AbortSignal} [signal] 由工具执行器提供的取消信号。
+   * @param {Function} [approveInstall] 由 DSH 发起的安装审批，只在冷启动需要修复时调用。
    * @returns {Promise<unknown>} host 返回的操作结果。
    */
-  async call(op, payload = {}, signal) {
+  async call(op, payload = {}, signal, approveInstall) {
     if (signal?.aborted) throw new Error('browser operation aborted')
     const conversationId = payload?.conversationId
     if (typeof conversationId !== 'string' || conversationId.trim() === '') {
@@ -235,7 +244,7 @@ export class HostClient {
     // 发起调用时捕获参数，避免等待 host 启动期间调用者修改对象而串到别的窗口。
     // request id/op 由客户端控制，conversationId 由工具的 exec.agent.id 提供。
     const message = { ...payload, conversationId, op }
-    const starting = this.ensureStarted()
+    const starting = this.ensureStarted(approveInstall, signal)
     const lifecycle = this.lifecycle
     await waitForStartup(starting, signal)
     await waitForStartup(this.configuration, signal)
@@ -250,13 +259,13 @@ export class HostClient {
     return this.request({ ...message, id: this.nextId++ }, CALL_TIMEOUT_MS, signal)
   }
 
-  ensureStarted() {
+  ensureStarted(approveInstall, ownerSignal) {
     // 必须先等待 starting：TCP 已连接不代表 hello 认证已经完成。
     if (this.starting !== null) return this.starting
     if (this.socket !== null && !this.socket.destroyed) return Promise.resolve()
     const lifecycle = new AbortController()
     this.lifecycle = lifecycle
-    const starting = this.start(lifecycle.signal).catch(error => {
+    const starting = this.start(lifecycle.signal, approveInstall, ownerSignal).catch(error => {
       // 旧启动稍后失败时，不能清理已经重启的新一代进程。
       if (this.lifecycle === lifecycle) this.dispose(error)
       throw error
@@ -267,10 +276,38 @@ export class HostClient {
     return starting
   }
 
-  async start(signal) {
+  async start(signal, approveInstall, ownerSignal) {
     // 磁盘被市场换包后，旧实例不得悄悄启动新 host；由 DSH 完成重载后再使用。
     verifyInstallation()
-    const electron = resolveElectronPath()
+    const runtime = inspectElectronRuntime({ legacy: !approveInstall })
+    let reason = runtime.status === 'invalid-override'
+      ? '指定的 ELECTRON_PATH 无法执行：' + runtime.path
+      : '未找到版本与资源均完整的独立 Electron 运行时。'
+    if (runtime.status === 'ready' || !approveInstall) {
+      const electron = resolveElectronPath(runtime)
+      try { return await this.launch(electron, signal, runtime.source === 'managed') } catch (error) {
+        if (!approveInstall || error.code !== 'BROWSER_USE_ELECTRON_VERSION_MISMATCH') throw error
+        reason = error.message
+        signal.throwIfAborted()
+        const stopped = waitForEvent(this.child, 'exit', () => true, signal, 5000, 'incompatible browser host did not exit')
+        this.releaseTransport()
+        await stopped
+      }
+    }
+    const plan = runtimeInstallPlan()
+    const installation = ownerSignal ? AbortSignal.any([signal, ownerSignal]) : signal
+    installation.throwIfAborted()
+    const approved = await approveInstall(plan, reason, installation)
+    installation.throwIfAborted()
+    if (approved !== true) throw new Error('已拒绝安装 Electron，本次浏览器操作已取消。')
+    verifyInstallation()
+    const electron = await installManagedRuntime(plan, installation, runtime.path)
+    installation.throwIfAborted()
+    verifyInstallation()
+    await this.launch(electron, signal, true)
+  }
+
+  async launch(electron, signal, managed) {
     const token = randomBytes(24).toString('hex')
     const env = { ...process.env, BROWSER_USE_TOKEN: token }
     // DSH 自身可能设置此变量；子进程必须运行 Electron，而不是普通 Node。
@@ -340,9 +377,9 @@ export class HostClient {
     signal.throwIfAborted()
     // id 0 留给认证；普通操作从 1 开始。认证也使用同一套请求清理逻辑。
     const hello = await this.request({ id: 0, op: 'hello', token }, 5000, signal)
-    if (!compatibleElectron(hello?.electronVersion)) {
+    if (!compatibleElectron(hello?.electronVersion) || (managed && hello.electronVersion !== managedVersion)) {
       const actual = typeof hello?.electronVersion === 'string' && hello.electronVersion ? hello.electronVersion : '(unreported)'
-      const error = new Error(`dsh-browser-use-automation: Electron at ${electron} reported version ${actual}. This plugin requires ${electronRange}. Install a compatible Electron in the DSH profile or correct ELECTRON_PATH.`)
+      const error = new Error(`dsh-browser-use-automation: Electron at ${electron} reported version ${actual}. This plugin requires ${managed ? managedVersion : electronRange}. Use a compatible Electron or approve managed runtime setup in DSH.`)
       error.code = 'BROWSER_USE_ELECTRON_VERSION_MISMATCH'
       throw error
     }
@@ -461,9 +498,7 @@ export class HostClient {
    * 这样旧资源稍后触发的 exit/close 回调不会误伤新启动的 host。
    */
   dispose(error = new Error('browser host disposed')) {
-    const { child, socket, lifecycle } = this
-    this.child = null
-    this.socket = null
+    const { lifecycle } = this
     this.lifecycle = null
     this.starting = null
     this.configuration = Promise.resolve()
@@ -473,7 +508,14 @@ export class HostClient {
     // 先把原始错误交给请求，再取消启动等待，避免把断连误报成用户取消。
     for (const pending of this.pending.values()) pending.reject(error)
     this.pending.clear()
+    this.releaseTransport()
     lifecycle?.abort(error)
+  }
+
+  releaseTransport() {
+    const { child, socket } = this
+    this.child = null
+    this.socket = null
     socket?.destroy()
     if (child !== null) {
       try {

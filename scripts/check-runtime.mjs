@@ -13,6 +13,8 @@ try {
   const runtime = inspectElectronRuntime()
   const result = {
     ...runtime, requiredElectron: electronRange,
+    interactiveStatus: runtime.source === 'managed' || runtime.source === 'ELECTRON_PATH' && runtime.status === 'ready'
+      ? 'ready-for-handshake' : 'approval-needed',
     platform: process.platform, arch: process.arch,
     statusMeaning: runtime.status === 'ready' ? 'Executable file found; actual Electron version and launch still require the host handshake.'
       : runtime.status === 'binary-missing' ? 'Electron package installed, but binary download/install is incomplete or not executable.'
@@ -20,7 +22,7 @@ try {
           : 'No declared package or profile executable found.',
     repair: {
       automaticChanges: false,
-      packageMissing: 'Use this DSH profile’s existing package manager to install the declared Electron dependency. Do not mix package managers.',
+      packageMissing: 'Run a browser tool in DSH and choose 安装并继续 to prepare the independent runtime.',
       binaryMissing: runtime.status === 'binary-missing' ? binaryRepairMessage(runtime)
         : 'When a compatible package is missing its executable, the startup error includes the local repair command if its installer is available.',
       mirror: 'npm --registry only controls package metadata/downloads. Configure ELECTRON_MIRROR explicitly if an Electron binary mirror is required, and verify the chosen source. No mirror is selected automatically.',
@@ -36,10 +38,10 @@ try {
       console.log(`Package: ${pkg.root} (npm metadata ${pkg.version ?? 'unknown'})`)
     }
     console.log(result.statusMeaning)
+    if (result.interactiveStatus === 'approval-needed') console.log(result.repair.packageMissing)
     console.log(result.repair.mirror)
     if (runtime.status === 'binary-missing') console.log(result.repair.binaryMissing)
     if (runtime.status === 'invalid-override') console.log(result.repair.override)
-    if (runtime.status === 'package-missing') console.log(result.repair.packageMissing)
     console.log('Read-only filesystem diagnosis; no browser, download, or profile update was started.')
   }
   process.exitCode = runtime.status === 'ready' ? 0 : 1

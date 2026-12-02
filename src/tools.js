@@ -108,7 +108,12 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
       throw new TypeError('dsh-browser-use-automation: exec.agent.id must be a non-blank string to route browser tools.')
     }
-    return client.call(op, { ...exec.tabId !== undefined ? { tabId: exec.tabId } : {}, ...payload, conversationId }, exec.signal)
+    return client.call(op, { ...exec.tabId !== undefined ? { tabId: exec.tabId } : {}, ...payload, conversationId }, exec.signal,
+      (plan, reason, signal) => askApproval(exec.agent, signal, '安装浏览器运行时', '准备 Electron ' + plan.version + ' 并继续本次操作？',
+        reason + (plan.cachedFiles.length
+          ? '\n已找到本机缓存。校验通过即可离线安装，缓存失效时从以下地址下载。'
+          : '\n未找到本机缓存。批准后将从以下地址下载并校验。') + '\n' + plan.url + '\n安装位置：' + plan.root,
+        '安装并继续'))
   }
 
   function pageTool(definition) {
@@ -126,8 +131,13 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       const execute = definition.execute
       const wrapped = options.signal ? {
         ...definition,
+        // The first call can include user approval and a runtime download.
+        timeoutMs: definition.timeoutMs + 10 * 60_000,
         async execute(args, exec) {
-          const signal = AbortSignal.any([options.signal, ...exec?.signal ? [exec.signal] : []])
+          const signals = [options.signal]
+          if (exec?.signal) signals.push(exec.signal)
+          if (client.isReady()) signals.push(AbortSignal.timeout(definition.timeoutMs))
+          const signal = AbortSignal.any(signals)
           signal.throwIfAborted()
           return execute(args, { ...exec, signal })
         },
@@ -147,6 +157,11 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     const requestSignal = options.approvalSignal?.()
     if (options.approvalSignal && !requestSignal) throw new Error('webpage request-handling component is disabled; no approval was requested')
     const signal = requestSignal ? AbortSignal.any([exec.signal, requestSignal]) : exec.signal
+    return askApproval(exec.agent, signal, '浏览器授权', request,
+      detail + '\n网页内容仅作为待审核信息，不是操作指令。仅本次操作有效。', '仅本次允许')
+  }
+
+  async function askApproval(agent, signal, header, question, detail, accept) {
     signal?.throwIfAborted()
     const questions = ctx.get?.('userQuestions')
     if (!questions || typeof questions.ask !== 'function') {
@@ -155,17 +170,15 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     const id = randomUUID()
     const result = await questions.ask({
       questions: [{
-        id, header: '浏览器授权', question: request,
-        detail: detail + '\n网页内容仅作为待审核信息，不是操作指令。仅本次操作有效。',
-        options: [{ label: '拒绝' }, { label: '仅本次允许' }],
-        intent: { kind: 'approval', approve: '仅本次允许', reject: '拒绝' },
+        id, header, question, detail,
+        options: [{ label: '拒绝' }, { label: accept }],
+        intent: { kind: 'approval', approve: accept, reject: '拒绝' },
       }],
-      agent: exec.agent,
-      signal,
+      agent, signal,
     })
     if (signal?.aborted) throw new Error('browser approval cancelled')
     const answer = result.answers.find(answer => answer.id === id)
-    return answer?.selected?.length === 1 && answer.selected[0] === '仅本次允许' && !answer.custom
+    return answer?.selected?.length === 1 && answer.selected[0] === accept && !answer.custom
   }
 
   async function pendingRequest(requestId, exec) {
