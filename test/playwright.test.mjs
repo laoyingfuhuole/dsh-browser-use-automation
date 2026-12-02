@@ -9,7 +9,7 @@ import { BrowserCore } from '../src/core.js'
 import { HostClient } from '../src/client.js'
 import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
 import { DownloadStore } from '../src/playwright-downloads.js'
-import { untilAborted } from '../src/playwright-page.js'
+import { createPage, untilAborted } from '../src/playwright-page.js'
 
 test('backend selection and native browser defaults are explicit', () => {
   assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof HostClient)
@@ -63,6 +63,28 @@ test('cancelled waits return immediately while the underlying operation settles'
   controller.abort(new Error('disabled'))
   await assert.rejects(result, /disabled/)
   operation.reject(new Error('backend disconnected'))
+})
+
+test('switching tabs between chord keys releases only the modifier that reached the original tab', async () => {
+  const events = []
+  const cdp = Object.assign(new EventEmitter(), { async send(method, params) {
+    if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page-a' } }
+    if (method === 'Input.dispatchKeyEvent') events.push([params.type, params.key])
+  } })
+  const page = Object.assign(new EventEmitter(), {
+    context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
+  })
+  const conversation = {
+    tabs: new Map(), syncNativeSelection: async () => events.length ? other : tab,
+  }
+  const other = { id: 'b' }
+  const tab = createPage(page, conversation, {
+    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
+  })
+  conversation.tabs.set(tab.id, tab).set(other.id, other)
+  conversation.active = tab
+  await assert.rejects(tab.run('key', { key: 'Shift+Space' }, new AbortController().signal), /selected tab changed/i)
+  assert.deepEqual(events, [['keyDown', 'Shift'], ['keyUp', 'Shift']])
 })
 
 test('over-budget and disabled downloads are cancelled and cannot publish an artifact', async t => {

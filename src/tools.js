@@ -120,7 +120,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     return defineTool({
       ...definition,
       parameters: { ...definition.parameters, tabId: { type: 'string',
-        description: 'Target tab ID from browser_use_tabs. Page operations default to the selected tab. Requests lists all tabs by default; respond and upload locate the originating request by ID.' } },
+        description: 'Target tab ID from browser_use_tabs. Page operations default to the selected tab. With Playwright, passing tabId selects it before the page action. Requests lists all tabs by default; respond and upload locate the originating request by ID.' } },
       execute: (args, exec) => definition.execute(args, { ...exec, tabId: args.tabId }),
     })
   }

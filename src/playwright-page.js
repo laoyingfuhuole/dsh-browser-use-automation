@@ -47,10 +47,26 @@ export function createPage(page, conversation, client) {
     directory: client.downloads.root, remainingDiskBudget: () => client.downloads.available(),
     enabled: client.capabilities(),
   })
+  async function assertInputTab() {
+    if (conversation.tabs.size < 2) return
+    const selected = await conversation.syncNativeSelection()
+    assertOperation()
+    if (conversation.active !== tab || (selected && selected !== tab)) {
+      throw new Error('Selected tab changed during input. Inspect the field before continuing.')
+    }
+  }
+  async function sendAction(method, params) {
+    // A matching mouse release still belongs to the tab that received the press.
+    if (method === 'Input.insertText' || (method === 'Input.dispatchMouseEvent' && params.type !== 'mouseReleased')) {
+      await assertInputTab()
+      assertOperation()
+    }
+    return send(method, params)
+  }
   actions = shared.createPageActions({
     id, versionOf: () => version, currentJob: () => active,
-    assertLive, assertOperation, whileLive, send,
-    cdp: async (method, params = {}) => { assertOperation(); const value = await send(method, params); assertOperation(); return value },
+    assertLive, assertOperation, whileLive, send: sendAction, beforeKeyDown: assertInputTab,
+    cdp: async (method, params = {}) => { assertOperation(); const value = await sendAction(method, params); assertOperation(); return value },
     delay: ms => sleep(ms, undefined, { signal: active.signal }),
     focusedFrame: () => focusedFrame(page), evaluateFrame: (frame, script) => frame.evaluate(script),
   })
@@ -171,6 +187,11 @@ export function createPage(page, conversation, client) {
   }
   const tab = {
     id, page, ready, ui,
+    interruptInput() {
+      if (active?.op === 'type') {
+        active.interrupt.abort(new Error('Selected tab changed during input. Inspect the field before continuing.'))
+      }
+    },
     run(op, args, caller) {
       // Check both on arrival and at dispatch. A blocked renderer may hold the
       // queue until approval; calls made during the dialog must not run afterward.
@@ -181,7 +202,7 @@ export function createPage(page, conversation, client) {
         await ready
         signal.throwIfAborted()
         ui.assertUnblocked()
-        active = { interrupt, signal }
+        active = { op, interrupt, signal }
         try { return await dispatch(op, args) } finally { active = undefined }
       })
       queue = result.catch(() => {})

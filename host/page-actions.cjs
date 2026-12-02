@@ -6,7 +6,7 @@ let nextElementRef = 0
 const EVAL_RESULT_MAX_CHARS = 1_000_000
 const READ_MAX_CHARS = 24_000
 
-function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame }) {
+function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown }) {
   const refs = new Map()
   const elementRegistryKey = '__dsh_refs_' + randomBytes(16).toString('hex')
   const readCursorKey = randomBytes(32)
@@ -323,7 +323,8 @@ function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, a
           modifiers: modifierMask,
         }
         const keyUp = { ...params, type: 'keyUp' }
-        await whileLive(() => {
+        await whileLive(async () => {
+          if (beforeKeyDown) await beforeKeyDown()
           assertOperation()
           release.unshift({ params: keyUp, modifierBit: modifier.bit })
           const command = send('Input.dispatchKeyEvent', params)
@@ -337,7 +338,8 @@ function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, a
         windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode,
         modifiers: modifierMask,
       }
-      await whileLive(() => {
+      await whileLive(async () => {
+        if (beforeKeyDown) await beforeKeyDown()
         assertOperation()
         release.unshift({ params: { ...params, type: 'keyUp', modifiers: modifierMask }, modifierBit: 0 })
         const producesText = key.text && (modifierMask === 0 || modifierMask === MODIFIER_DEFINITIONS.Shift.bit)

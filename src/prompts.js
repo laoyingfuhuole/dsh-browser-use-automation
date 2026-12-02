@@ -7,7 +7,8 @@ export const corePrompt = [
 
 export const playwrightPrompt = [
   'Use the system Chromium browser through Playwright. Each conversation owns a separate browser profile and tabs.',
-  'The default browser is headless. When the user explicitly configures visible mode, its native address bar and tabs are available. Pass tabId to target a specific tab.',
+  'The default browser is headless. When the user explicitly configures visible mode, its native address bar and tabs are available.',
+  'A page tool with tabId selects that browser tab before acting and leaves it selected. Without tabId it uses the selected tab. To fill A using information from B, read B with its tabId, then type with A’s tabId and A’s snapshot ref. No separate select call is required.',
   'Login persists within the conversation unless configured for isolated temporary storage. Browser permissions are denied.',
   'Cancellation cannot undo effects. Inspect state before continuing. Never automatically repeat a mutation, close or reset.',
 ].join(' ')

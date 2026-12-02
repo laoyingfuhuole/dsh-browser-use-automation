@@ -71,11 +71,11 @@ class Conversation {
     const tab = createPage(page, this, this.client)
     this.pages.set(page, tab)
     this.tabs.set(tab.id, tab)
-    this.active ??= tab
+    if (!this.active) this.setActive(tab)
     page.on('popup', child => {
       const popup = this.adopt(child)
-      if (this.active === tab) this.active = popup
-      else if (!this.client.settings.options.headless) {
+      if (this.active === tab) this.setActive(popup)
+      else {
         // Chrome can activate a background opener's popup in its native tab strip.
         // Keep the logical selection until a later native switch or explicit select.
         this.backgroundPopups.add(popup)
@@ -90,7 +90,7 @@ class Conversation {
     this.tabs.delete(tab.id)
     this.backgroundPopups.delete(tab)
     for (const [target, pageId] of this.tabTargets) if (pageId === tab.pageTargetId) this.tabTargets.delete(target)
-    if (this.active === tab) this.active = [...this.tabs.values()].at(-1)
+    if (this.active === tab) this.setActive([...this.tabs.values()].at(-1))
     if (!this.active && !this.lifetime.signal.aborted) {
       // Chrome on macOS can stay alive after its last native window is closed.
       void this.client.close(this).catch(() => {})
@@ -149,20 +149,26 @@ class Conversation {
     return tab
   }
 
-  refreshNativeSelection() {
-    if (this.nativeRefresh || !this.browserSession || this.lifetime.signal.aborted) return
-    this.nativeRefresh = this.selectedTab().catch(() => {}).finally(() => { this.nativeRefresh = undefined })
+  setActive(tab) {
+    if (this.active === tab) return
+    this.active?.interruptInput()
+    this.active = tab
   }
 
-  async selectedTab() {
-    if (this.tabs.size < 2 || this.client.settings.options.headless) return this.target()
+  refreshNativeSelection() {
+    if (this.nativeRefresh || !this.browserSession || this.lifetime.signal.aborted) return
+    this.nativeRefresh = this.syncNativeSelection().catch(() => {}).finally(() => { this.nativeRefresh = undefined })
+  }
+
+  async syncNativeSelection() {
+    if (this.tabs.size < 2) return this.target()
     const previous = this.active
     const guarded = [...this.backgroundPopups]
     const session = this.browserSession
     const { targetInfos } = await session.send('Target.getTargets', { filter: [{ type: 'tab' }] })
     const selected = targetInfos.filter(info => info.embedderData?.tabActive)
     // Older Chromium and multiple user-created windows may not identify a unique active tab.
-    if (selected.length !== 1) return this.target()
+    if (selected.length !== 1) return
     const targetId = selected[0].targetId
     let pageId = this.tabTargets.get(targetId)
     if (!pageId) {
@@ -193,36 +199,64 @@ class Conversation {
     for (const tab of this.tabs.values()) {
       await tab.ready
       if (tab.pageTargetId === pageId) {
-        if (this.active !== previous) return this.target()
+        if (this.active !== previous) return
         for (const popup of guarded) if (popup !== tab) this.backgroundPopups.delete(popup)
-        if (!this.backgroundPopups.has(tab)) this.active = tab
-        return this.target()
+        if (!this.client.settings.options.headless && !this.backgroundPopups.has(tab)) this.setActive(tab)
+        return tab
       }
     }
-    return this.target()
   }
 
-  async tabAction(action, id, first, signal) {
-    const task = this.tabQueue.then(async () => {
+  async selectForAction(id, signal) {
+    const native = await this.syncNativeSelection()
+    signal.throwIfAborted()
+    const tab = this.target(id)
+    if (native !== tab) await tab.page.bringToFront()
+    this.backgroundPopups.delete(tab)
+    this.setActive(this.target(tab.id))
+    signal.throwIfAborted()
+    return tab
+  }
+
+  enqueue(signal, perform) {
+    const task = this.tabQueue.then(() => {
       signal.throwIfAborted()
-      if (action === 'new' && !first) this.active = this.adopt(await this.context.newPage())
-      else if (action === 'select') {
-        const tab = this.target(id)
-        if (!this.client.settings.options.headless) await tab.page.bringToFront()
-        this.backgroundPopups.delete(tab)
-        this.active = tab
-      } else if (action === 'close') {
+      return perform()
+    })
+    this.tabQueue = task.catch(() => {})
+    return untilAborted(task, signal)
+  }
+
+  runPage(op, args, signal) {
+    // A queued action must not outlive a dialog it encountered. An implicit
+    // target can still change if an earlier queued call selects another tab.
+    const tabAtArrival = this.target(args.tabId)
+    let blockedAtArrival
+    try { tabAtArrival.ui.assertUnblocked() } catch (error) {
+      if (args.tabId !== undefined) throw error
+      blockedAtArrival = error
+    }
+    return this.enqueue(signal, async () => {
+      const tab = await this.selectForAction(args.tabId, signal)
+      if (blockedAtArrival && tab === tabAtArrival) throw blockedAtArrival
+      return tab.run(op, args, signal)
+    })
+  }
+
+  tabAction(action, id, first, signal) {
+    return this.enqueue(signal, async () => {
+      if (action === 'new' && !first) this.setActive(this.adopt(await this.context.newPage()))
+      else if (action === 'select') await this.selectForAction(id, signal)
+      else if (action === 'close') {
         const tab = this.target(id)
         if (this.tabs.size === 1) this.adopt(await this.context.newPage())
         signal.throwIfAborted()
         await tab.page.close()
       }
-      if (action === 'list') await this.selectedTab()
+      if (action === 'list') await this.syncNativeSelection()
       const tabs = await Promise.all([...this.tabs.values()].map(tab => tab.describe()))
       return { activeTabId: this.active?.id ?? '', tabs }
     })
-    this.tabQueue = task.catch(() => {})
-    return task
   }
 
   async close() {
@@ -302,7 +336,7 @@ export class PlaywrightClient {
     signal = AbortSignal.any([signal, conversation.lifetime.signal])
     await untilAborted(conversation.ready, signal)
     signal.throwIfAborted()
-    if (op === 'tabs') return untilAborted(conversation.tabAction(action, tabId, first, signal), signal)
+    if (op === 'tabs') return conversation.tabAction(action, tabId, first, signal)
     if (op === 'requests') {
       const result = { requests: [], audit: [] }
       for (const tab of tabId === undefined ? conversation.tabs.values() : [conversation.target(tabId)]) {
@@ -317,9 +351,7 @@ export class PlaywrightClient {
       if (op === 'respond') return tab.ui.resolve(args.requestId, args.accept, args.value)
       return tab.ui.upload(args.requestId, args.paths, () => signal.throwIfAborted())
     }
-    const tab = tabId === undefined ? await conversation.selectedTab() : conversation.target(tabId)
-    signal.throwIfAborted()
-    return tab.run(op, args, signal)
+    return conversation.runPage(op, args, signal)
   }
 
   dispose() {

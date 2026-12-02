@@ -7,12 +7,14 @@
 | 配置 | 实验分支的行为 |
 | --- | --- |
 | 默认 | 每个对话首次操作时启动自己的无界面浏览器。标签共用该对话的登录资料。后续操作复用实例，主动关闭后再调用会重新启动。 |
-| `BROWSER_USE_HEADLESS=0` | 主动开启可见模式。也可在核心插件行配置 `headless: false`。普通 Chrome 窗口提供地址栏、标签栏和手动登录；启动和显式选标签时可能切到前台。 |
+| `BROWSER_USE_HEADLESS=0` | 主动开启可见模式。也可在核心插件行配置 `headless: false`。普通 Chrome 窗口提供地址栏、标签栏和手动登录；启动和切换到另一个标签时可能切到前台。 |
 | `BROWSER_USE_CHANNEL=chrome/msedge` | 选择已安装的浏览器。非标准安装可设 `BROWSER_USE_EXECUTABLE_PATH` 为可执行文件的绝对路径。 |
 | `BROWSER_USE_SESSION_MODE=isolated` | 每个对话使用临时资料，关闭或重置后清除。默认的 `conversation` 模式将持久资料放在 `$DSH_HOME/browser-use/playwright/<channel>/<会话哈希>`。可用 `BROWSER_USE_USER_DATA_DIR` 指定其父目录。 |
 | `BROWSER_USE_BACKEND=electron` | 使用 v0.9.0 的离屏窗口、Dock 菜单和跨对话共享登录。也可在核心插件行配置 `backend: electron`。 |
 
 环境变量要在启动 DSH 时传入；修改核心配置后重新加载插件。Playwright 使用单独的资料目录，第一次使用网站需要登录。一个对话中的多个原生标签和网页弹出的新标签都会进入 `browser_use_tabs`。在支持原生标签状态的 Chrome 上，工具可跟随同一窗口的手工切换；旧内核或同一对话人工拆出多个窗口时，请显式传 `tabId`。Chrome 默认拒绝摄像头、定位等浏览器权限。表单弹窗和上传仍走 DSH 会话审批，已有的网页授权不能转移给其他页面。
+
+Playwright 按当前选中的网页标签操作。举例来说，模型在 A 填表时，可以给 `browser_use_read` 传 B 的 `tabId` 切过去查资料，再给 `browser_use_type` 传 A 的 `tabId` 和 A 的输入框引用，切回 A 继续填写。插件在同一次调用内完成选标签和操作。省略 `tabId` 会沿用当前标签。同一对话的页面操作按顺序执行，查询下载或待审批请求不会切换页面。
 
 在仓库中可运行以下命令。macOS 需要已安装 Google Chrome。验证脚本使用本地 HTTP 页面和临时测试资料，结束后关闭测试窗口。它会加载 DSH 的工具定义，使用测试会话回答审批。macOS 可在仓库执行 `swift scripts/check-playwright-focus.swift`，用系统的前台应用通知和轮询监测完整测试。若要亲自查看窗口，运行 `BROWSER_USE_HEADLESS=0 npm run smoke:playwright`。
 

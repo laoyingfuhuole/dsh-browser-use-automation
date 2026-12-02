@@ -61,7 +61,7 @@ const server = createServer((req, res) => {
     return res.end('download fixture')
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-  res.end(req.url === '/next' ? '<title>第二页</title><h1>第二页</h1>' : fixture)
+  res.end(req.url === '/next' ? '<title>第二页</title><h1>第二页</h1><p>资料编号 716</p><input id="reference">' : fixture)
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const origin = 'http://127.0.0.1:' + server.address().port
@@ -158,11 +158,62 @@ try {
   const other = tabs.tabs.find(tab => tab.id !== tabId)
   assert.equal(other.url, origin + '/next')
   assert.equal(tabs.activeTabId, other.id)
-  // Open a second popup from the now-background first page.
-  await call('click', { ref: ref('#popup'), tabId })
+  // Observe Chrome's own tab strip independently of the plugin's selected ID.
+  async function assertSelected(id, url) {
+    assert.equal((await call('tabs', { action: 'list' })).activeTabId, id)
+    const { targetInfos } = await debug.send('Target.getTargets', { filter: [{ type: 'tab' }] })
+    assert.deepEqual(targetInfos.filter(t => t.embedderData?.tabActive).map(t => t.url), [url])
+  }
+  await call('type', { ref: ref('#message'), text: '，编号', mode: 'fast', tabId })
+  await assertSelected(tabId, origin + '/')
+  const info = await call('read', { selector: 'p', tabId: other.id })
+  assert.equal(info.text, '资料编号 716')
+  await assertSelected(other.id, other.url)
+  await assert.rejects(call('type', { ref: ref('#message'), text: 'wrong tab' }), /stale/)
+  await call('type', { ref: ref('#message'), text: '716', tabId })
+  await call('insert_text', { text: '。' })
+  await assertSelected(tabId, origin + '/')
+  const a = conversation.target(tabId).page
+  const b = conversation.target(other.id).page
+  assert.equal(await a.locator('#message').inputValue(), '你好 Chrome，编号716。')
+  assert.equal(await b.locator('#reference').inputValue(), '')
+
+  // Let a B read arrive after typing started. Every character must land before B is selected.
+  const typing = call('type', { ref: ref('#message'), text: 'abcdefghijklmnop', mode: 'human', tabId })
+  await poll(async () => (await a.locator('#message').inputValue()).includes('。a'))
+  const cancelled = new AbortController()
+  const queued = registry.get('browser_use_eval').execute(
+    { expression: 'window.unexpectedAction = true', tabId: other.id }, { agent: { id: 'A' }, signal: cancelled.signal },
+  )
+  await sleep(0) // Allow the tool to enter the conversation queue.
+  cancelled.abort(new Error('cancel queued page operation'))
+  await assert.rejects(queued, /cancel queued page operation/)
+  const reading = call('read', { selector: 'p', tabId: other.id }).then(async result => {
+    assert.ok((await a.locator('#message').inputValue()).endsWith('abcdefghijklmnop'))
+    assert.equal(result.text, '资料编号 716')
+    assert.equal(await b.evaluate(() => window.unexpectedAction), undefined)
+  })
+  await Promise.all([typing, reading])
+  await assertSelected(other.id, other.url)
+  const before = await a.locator('#message').inputValue()
+  const interrupted = assert.rejects(call('type', {
+    ref: ref('#message'), text: 'x'.repeat(80), mode: 'human', tabId,
+  }), /selected tab changed/i)
+  await poll(async () => (await a.locator('#message').inputValue()).length > before.length)
+  await b.bringToFront() // Simulate a native switch outside the plugin during typing.
+  await interrupted
+  const partial = await a.locator('#message').inputValue()
+  assert.ok(partial.length > before.length && partial.length < before.length + 80)
+  await call('tabs', { action: 'select', tabId: other.id })
+  await assertSelected(other.id, other.url)
+  assert.equal(await b.locator('#reference').inputValue(), '')
+
+  // A website can still open its own popup from a background page, outside a tool call.
+  await a.evaluate(() => { window.open('/next', '_blank') })
   const three = await poll(async () => { const value = await call('tabs', { action: 'list' }); return value.tabs.length === 3 && value })
   assert.equal(three.activeTabId, other.id)
   assert.equal((await call('snapshot')).tabId, other.id)
+  assert.equal(await a.locator('#message').inputValue(), partial)
   const backgroundPopup = three.tabs.find(tab => tab.id !== tabId && tab.id !== other.id)
   if (!core.client.settings.options.headless) {
     await conversation.target(other.id).page.bringToFront()
@@ -194,14 +245,16 @@ try {
   await assert.rejects(call('eval', { expression: "document.querySelector('#dialog').click()", tabId }), /pending/)
   const dialog = await pending('prompt')
   assert.equal(dialog.url, origin + '/')
-  const duringDialog = call('eval', { expression: 'window.unexpectedAction = true', tabId })
+  const duringDialog = Promise.all([{ tabId }, {}].map(target => assert.rejects(
+    call('eval', { expression: 'window.unexpectedAction = true', ...target }), /request is pending/,
+  )))
   // Release the real modal even on failure, so a queued command cannot hang the test.
   const outcome = await Promise.race([
-    duringDialog.then(() => 'executed', error => error.message),
+    duringDialog.then(() => 'rejected', error => error.message),
     sleep(1000, 'still queued'),
   ])
   assert.equal((await call('respond', { requestId: dialog.id, accept: true, value: '已批准' })).accepted, true)
-  assert.match(outcome, /request is pending/)
+  assert.equal(outcome, 'rejected')
   assert.equal((await call('assert', { js: "out.textContent === '已批准' && !window.unexpectedAction", tabId })).pass, true)
   await assert.rejects(call('click', { ref: ref('#upload'), tabId }), /pending/)
   const upload = await pending('upload')
@@ -235,7 +288,7 @@ try {
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   assert.equal(covered.size, 24)
-  console.log('PASS: all 24 registered browser tools, background popup routing, modal rejection, download directory recovery and concurrent quotas, PDF and session isolation')
+  console.log('PASS: all 24 browser tools, A/B/A native tab selection, serialized page actions, interrupted input, background popup routing, dialogs, files and session isolation')
 } finally {
   for (const response of heldDownloads) response.end()
   await core?.dispose()
