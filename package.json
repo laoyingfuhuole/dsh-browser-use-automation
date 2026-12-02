@@ -1,7 +1,7 @@
 {
   "name": "dsh-browser-use-automation",
   "version": "0.9.0",
-  "description": "面向 DeepSeek Harness 的完全后台浏览器自动化插件：每个对话一个离屏 Electron 窗口，真实 CDP 输入，不抢焦点，支持点击、输入、截图、读页与登录。",
+  "description": "面向 DeepSeek Harness 的浏览器自动化插件，实验分支支持 Playwright 驱动系统 Chrome / Edge 和 Electron 后端。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -30,6 +30,7 @@
     "scripts/check-install.mjs",
     "scripts/prepare-release.mjs",
     "scripts/check-runtime.mjs",
+    "scripts/smoke-playwright.mjs",
     "integrity.json"
   ],
   "scripts": {
@@ -38,7 +39,8 @@
     "check:install": "node scripts/check-install.mjs",
     "prepare:release": "node scripts/prepare-release.mjs",
     "check:release": "node scripts/prepare-release.mjs --check",
-    "check:runtime": "node scripts/check-runtime.mjs"
+    "check:runtime": "node scripts/check-runtime.mjs",
+    "smoke:playwright": "node scripts/smoke-playwright.mjs"
   },
   "dsh": {
     "bundle": {
@@ -66,7 +68,8 @@
   },
   "dependencies": {
     "@electron/get": "5.1.0",
-    "extract-zip": "2.0.1"
+    "extract-zip": "2.0.1",
+    "playwright-core": "1.65.0"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-system-prompt": ">=0.1.1-rc.2 <0.3.0",

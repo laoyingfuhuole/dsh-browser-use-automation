@@ -5,6 +5,13 @@ export const corePrompt = [
   'Browser UI remains intercepted even when features are off; disabled file or request features reject instead of showing OS dialogs.',
 ].join(' ')
 
+export const playwrightPrompt = [
+  'Use the system Chromium browser through Playwright. Each conversation owns a separate browser profile and tabs.',
+  'The default browser is headless. When the user explicitly configures visible mode, its native address bar and tabs are available. Pass tabId to target a specific tab.',
+  'Login persists within the conversation unless configured for isolated temporary storage. Browser permissions are denied.',
+  'Cancellation cannot undo effects. Inspect state before continuing. Never automatically repeat a mutation, close or reset.',
+].join(' ')
+
 export const componentPrompts = {
   basic: [
     'Use browser_use_tabs to list/new/select/close tabs. Page tools accept an optional tabId. Pass it for multi-step workflows. A popup may select a new tab.',

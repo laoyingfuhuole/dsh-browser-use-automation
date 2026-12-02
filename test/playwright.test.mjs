@@ -1,0 +1,90 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { BrowserCore } from '../src/core.js'
+import { HostClient } from '../src/client.js'
+import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
+import { DownloadStore } from '../src/playwright-downloads.js'
+import { untilAborted } from '../src/playwright-page.js'
+
+test('backend selection and native browser defaults are explicit', () => {
+  assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof HostClient)
+  assert.ok(new BrowserCore({ backend: 'playwright' }).client instanceof PlaywrightClient)
+  assert.throws(() => new BrowserCore({ backend: 'unknown' }), /backend/)
+  for (const [platform, channel] of [['darwin', 'chrome'], ['win32', 'msedge']]) {
+    const settings = launchSettings({}, {}, platform)
+    assert.equal(settings.options.channel, channel)
+    assert.equal(settings.options.headless, true)
+    assert.equal(settings.options.chromiumSandbox, true)
+    assert.equal(settings.mode, 'conversation')
+  }
+})
+
+test('profiles stay beneath a backend-specific directory and invalid settings fail before launch', () => {
+  const env = { BROWSER_USE_USER_DATA_DIR: tmpdir(), BROWSER_USE_SESSION_MODE: 'isolated', BROWSER_USE_HEADLESS: '1' }
+  const settings = launchSettings({}, env, 'darwin')
+  assert.equal(settings.root, join(tmpdir(), 'playwright', 'chrome'))
+  assert.deepEqual(settings.options.viewport, { width: 1400, height: 900 })
+  assert.equal(settings.mode, 'isolated')
+  assert.equal(launchSettings({}, { BROWSER_USE_HEADLESS: '0' }).options.headless, false)
+  assert.equal(launchSettings({ headless: true }, { BROWSER_USE_HEADLESS: '0' }).options.headless, true)
+  assert.throws(() => launchSettings({}, { BROWSER_USE_HEADLESS: 'yes' }), /headless/)
+  assert.throws(() => launchSettings({}, { BROWSER_USE_USER_DATA_DIR: 'relative' }), /absolute/)
+  assert.throws(() => launchSettings({}, { BROWSER_USE_SESSION_MODE: 'shared' }), /Electron/)
+})
+
+test('cold queries and stale tab requests never open a browser or create a profile', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-lazy-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const client = new PlaywrightClient({}, { DSH_HOME: root })
+  client.configureComponents(['basic', 'files', 'requests'])
+  const call = (op, component, rest) => client.call(op, { component, conversationId: 'A', ...rest })
+  assert.deepEqual(await call('tabs', 'basic', { action: 'list' }), { activeTabId: '', tabs: [] })
+  assert.deepEqual(await call('requests', 'requests'), { requests: [], audit: [] })
+  assert.deepEqual(await call('downloads', 'files'), { downloads: [] })
+  await assert.rejects(call('state', 'basic', { tabId: 'from another conversation' }), /unknown/)
+  await assert.rejects(call('pdf', 'basic'), /unavailable/)
+  client.configureComponents(['files'])
+  await assert.rejects(call('upload', 'files', { requestId: 'unknown' }), /disabled/)
+  assert.equal(client.isReady(), false)
+  assert.equal(existsSync(join(root, 'browser-use')), false)
+  await client.dispose()
+  await assert.rejects(call('downloads', 'files'), /disposed/)
+})
+
+test('cancelled waits return immediately while the underlying operation settles', async () => {
+  const controller = new AbortController()
+  const operation = Promise.withResolvers()
+  const result = untilAborted(operation.promise, controller.signal)
+  controller.abort(new Error('disabled'))
+  await assert.rejects(result, /disabled/)
+  operation.reject(new Error('backend disconnected'))
+})
+
+test('over-budget and disabled downloads are cancelled and cannot publish an artifact', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-download-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, { BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: '8' })
+  const calls = []
+  const session = Object.assign(new EventEmitter(), { async send(method, params) { calls.push({ method, ...params }) } })
+  let enabled = true
+  const manager = await store.attach(session, 'A', () => enabled)
+  for (const filename of ['oversize', 'disabled']) {
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: filename })
+    writeFileSync(join(calls[0].downloadPath, guid), '0123456789')
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 10, totalBytes: 10, state: 'completed' })
+    assert.ok(calls.some(command => command.method === 'Browser.cancelDownload' && command.guid === guid))
+    assert.equal(store.list('A').at(-1).state, 'failed')
+    assert.equal(store.list('A').at(-1).path, undefined)
+    assert.equal(existsSync(join(calls[0].downloadPath, guid)), false)
+    enabled = false
+  }
+  assert.deepEqual(store.list('B'), [])
+  manager.dispose()
+  assert.equal(existsSync(calls[0].downloadPath), false)
+})

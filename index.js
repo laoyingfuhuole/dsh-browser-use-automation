@@ -1,16 +1,5 @@
-/**
- * 插件入口：只做组装，不在这里执行浏览器操作。代码语言是 JavaScript。
- * 阅读顺序：apply 提供共享核心 → 独立组件注册工具 → src/client.js 发送请求
- * → host/main.cjs 在单独的 Electron 进程中操作页面。
- *
- * 每个插件实例共用一个客户端和一个 Electron host，各对话独享窗口和操作队列。
- * 所有窗口共享登录存储；工具不把窗口带到前台，用户通过 Dock 主动查看除外。
- * 构造客户端不启动 Electron，卸载插件才释放全部窗口和共享进程。
- * @module dsh-browser-use-automation
- */
-
 import { BrowserCore } from './src/core.js'
-import { corePrompt } from './src/prompts.js'
+import { corePrompt, playwrightPrompt } from './src/prompts.js'
 import { verifyInstallation } from './src/integrity.js'
 
 export const name = 'dsh-browser-use-automation'
@@ -32,7 +21,7 @@ export function apply(ctx, config = {}) {
   // effect 接收安装函数，安装函数返回卸载时执行的清理函数。这里不能立即
   // 调用 dispose，否则插件刚加载就会关闭资源；卸载时才结束进程和未完成请求。
   ctx.effect(() => () => {
-    core.dispose()
+    return core.dispose()
   })
   ctx.provide('browserUse', core)
 
@@ -40,7 +29,7 @@ export function apply(ctx, config = {}) {
   const removePrompt = ctx.systemPrompt.section({
     name: 'tool:dsh-browser-use-automation',
     order: 150,
-    text: corePrompt,
+    text: core.backend === 'playwright' ? playwrightPrompt : corePrompt,
   })
   ctx.effect(() => removePrompt)
 }

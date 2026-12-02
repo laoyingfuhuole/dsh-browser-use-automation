@@ -1,5 +1,31 @@
 # dsh-browser-use-automation
 
+## Playwright 实验分支
+
+在 `experiment/playwright` 上，DSH 的 24 个浏览器工具默认通过 Playwright 启动本机浏览器。macOS 使用 Google Chrome，Windows 预设为 Microsoft Edge。默认在无界面模式工作；模型打开页面、切换标签和处理网页请求时不显示 Chrome 窗口。查询空会话的标签、下载和请求不会启动浏览器。安装 `playwright-core` 只提供控制库，浏览器使用本机安装的版本。
+
+| 配置 | 实验分支的行为 |
+| --- | --- |
+| 默认 | 每个对话首次操作时启动自己的无界面浏览器。标签共用该对话的登录资料。后续操作复用实例，主动关闭后再调用会重新启动。 |
+| `BROWSER_USE_HEADLESS=0` | 主动开启可见模式。也可在核心插件行配置 `headless: false`。普通 Chrome 窗口提供地址栏、标签栏和手动登录；启动和显式选标签时可能切到前台。 |
+| `BROWSER_USE_CHANNEL=chrome/msedge` | 选择已安装的浏览器。非标准安装可设 `BROWSER_USE_EXECUTABLE_PATH` 为可执行文件的绝对路径。 |
+| `BROWSER_USE_SESSION_MODE=isolated` | 每个对话使用临时资料，关闭或重置后清除。默认的 `conversation` 模式将持久资料放在 `$DSH_HOME/browser-use/playwright/<channel>/<会话哈希>`。可用 `BROWSER_USE_USER_DATA_DIR` 指定其父目录。 |
+| `BROWSER_USE_BACKEND=electron` | 使用 v0.9.0 的离屏窗口、Dock 菜单和跨对话共享登录。也可在核心插件行配置 `backend: electron`。 |
+
+环境变量要在启动 DSH 时传入；修改核心配置后重新加载插件。Playwright 使用单独的资料目录，第一次使用网站需要登录。一个对话中的多个原生标签和网页弹出的新标签都会进入 `browser_use_tabs`。在支持原生标签状态的 Chrome 上，工具可跟随同一窗口的手工切换；旧内核或同一对话人工拆出多个窗口时，请显式传 `tabId`。Chrome 默认拒绝摄像头、定位等浏览器权限。表单弹窗和上传仍走 DSH 会话审批，已有的网页授权不能转移给其他页面。
+
+在仓库中可运行以下命令。macOS 需要已安装 Google Chrome。验证脚本使用本地 HTTP 页面和临时测试资料，结束后关闭测试窗口。它会加载 DSH 的工具定义，使用测试会话回答审批。macOS 可在仓库执行 `swift scripts/check-playwright-focus.swift`，用系统的前台应用通知和轮询监测完整测试。若要亲自查看窗口，运行 `BROWSER_USE_HEADLESS=0 npm run smoke:playwright`。
+
+```sh
+npm install --ignore-scripts --no-package-lock
+npm test
+npm run smoke:playwright
+```
+
+以下文档记录已发布的 v0.9.0 和可选 Electron 后端。其离屏行为、共享登录和 `check:runtime` 命令适用于 Electron。
+
+## Electron 后端
+
 面向 [DeepSeek Harness](https://github.com/deepseek-ai) 的后台浏览器自动化插件。一个 Electron host 为不同对话分配独立编号的离屏窗口，使用 CDP 输入和快照 ref，不抢焦点；默认共享登录状态，也可选择按对话隔离的内存会话。
 
 ## 当前版本

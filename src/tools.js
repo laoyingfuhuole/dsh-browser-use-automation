@@ -215,7 +215,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_open',
-    description: 'Open an http(s) URL in this conversation’s background browser window and return the resulting snapshot. This navigates the target tab and preserves the other tabs. It does not open a visible window or focus anything. Use the returned element refs with browser_use_click and browser_use_type.',
+    description: 'Open an http(s) URL in this conversation’s browser window and return the resulting snapshot. This navigates the target tab and preserves the other tabs. Use the returned element refs with browser_use_click and browser_use_type.',
     parameters: {
       url: { type: 'string', required: true, description: 'The http(s) URL to open.' },
     },
@@ -249,7 +249,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_click',
-    description: 'Click the interactive element with the given ref from the latest browser_use_snapshot. The click is a real CDP mouse event at the element centre; it never raises or focuses the Electron window.',
+    description: 'Click the interactive element with the given ref from the latest browser_use_snapshot. The click is a real CDP mouse event at the element centre; it targets the selected page.',
     parameters: {
       ref: { type: 'number', required: true, description: 'Ref from the latest snapshot.' },
     },

@@ -247,7 +247,7 @@ export async function createHostHarness(t, { platform = 'linux', authenticate = 
         accessSync: (...args) => filesystem.accessSync(...args),
         constants: filesystem.constants,
       }
-      if (name === './native-ui.cjs' || name === './download-quota.cjs') {
+      if (['./native-ui.cjs', './download-quota.cjs', './page-actions.cjs'].includes(name)) {
         const module = { exports: {} }
         const body = readFileSync(new URL(`../../host/${name.slice(2)}`, import.meta.url), 'utf8')
         vm.runInContext(`(function(require,module,exports,__dirname) { ${body}\n })`, context)(context.require, module, module.exports, '/fixture/host')

@@ -1,7 +1,16 @@
 'use strict'
 
 const { lstatSync, opendirSync } = require('node:fs')
-const { join } = require('node:path')
+const { join, basename, win32 } = require('node:path')
+
+function downloadFilename(name) {
+  const suggested = basename(win32.basename(name))
+  const characters = Array.from(suggested.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').replace(/[. ]+$/g, ''))
+  while (Buffer.byteLength(characters.join(''), 'utf8') > 180) characters.pop()
+  let filename = characters.join('') || 'download'
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(filename)) filename = '_' + filename
+  return filename
+}
 
 function downloadLimits(env) {
   const mib = 1024 * 1024
@@ -51,4 +60,4 @@ function remainingDiskBudget(root, limit, reservations) {
   return Math.max(0, remaining)
 }
 
-module.exports = { downloadLimits, remainingDiskBudget }
+module.exports = { downloadFilename, downloadLimits, remainingDiskBudget }

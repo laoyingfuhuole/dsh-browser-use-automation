@@ -33,7 +33,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
   let capabilities = enabled
   function answer(entry, value) {
     if (!entry.finish) return
-    entry.finish(value)
+    return entry.finish(value)
   }
   function remember(request, outcome) {
     audit.push({ id: request.id, kind: request.kind, outcome })
@@ -41,14 +41,14 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
   }
   function add(kind, detail, finish) {
     if (!capabilities.requests || (['print', 'upload'].includes(kind) && !capabilities.files)) {
-      finish?.({ accepted: false })
+      finish?.({ accepted: false })?.catch?.(() => {})
       const request = { id: randomBytes(16).toString('hex'), kind, ...detail }
       remember(request, 'rejected-component-disabled')
       interrupt('browser request rejected because the required component is disabled; enable it before a new user-requested operation')
       return undefined
     }
     if (pending.size >= 10) {
-      finish?.({ accepted: false })
+      finish?.({ accepted: false })?.catch?.(() => {})
       throw new Error('too many pending browser requests; resolve or dismiss existing requests first')
     }
     const request = { id: randomBytes(16).toString('hex'), kind, ...detail }
@@ -74,14 +74,17 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
       throw new Error('this request requires a dedicated upload or PDF tool, or is unsupported')
     }
     pending.delete(id)
-    answer(entry, { accepted, value: value ?? entry.request.defaultValue ?? '' })
-    remember(entry.request, accepted ? 'accepted' : 'dismissed')
-    return { id, accepted }
+    const result = answer(entry, { accepted, value: value ?? entry.request.defaultValue ?? '' })
+    const confirmed = () => {
+      remember(entry.request, accepted ? 'accepted' : 'dismissed')
+      return { id, accepted }
+    }
+    return result?.then ? result.then(confirmed) : confirmed()
   }
   function invalidate(predicate = () => true) {
     for (const [id, entry] of pending) {
       if (!predicate(entry)) continue
-      try { answer(entry, { accepted: false }) } catch (error) {
+      try { answer(entry, { accepted: false })?.catch?.(() => {}) } catch (error) {
         console.error(`[dsh-browser-use-automation] could not invalidate browser request ${entry.request.id}: ${error.message}`)
       }
       remember(entry.request, 'invalidated')
@@ -101,6 +104,13 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
       }
     },
     resolve, invalidate,
+    add,
+    closedDialog(id, accepted) {
+      const entry = pending.get(id)
+      if (!entry || !['alert', 'confirm', 'prompt'].includes(entry.request.kind)) return
+      pending.delete(id)
+      remember(entry.request, accepted ? 'accepted-in-browser' : 'dismissed-in-browser')
+    },
     receive(event, payload) {
       if (!payload || !['alert', 'confirm', 'prompt', 'print', 'unsupported'].includes(payload.kind)) {
         event.returnValue = { accepted: false }
@@ -172,6 +182,10 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
         throw error
       }
     },
+    registerFileInput(detail, input) {
+      const request = add('upload', detail, () => input.dispose())
+      if (request) pending.get(request.id).input = input
+    },
     async upload(id, paths, guard) {
       if (!capabilities.files || !capabilities.requests) throw new Error('file or request component disabled')
       guard()
@@ -187,22 +201,31 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
         accessSync(canonical, constants.R_OK)
         return canonical
       })
-      const node = await command('DOM.describeNode', { backendNodeId: entry.backendNodeId })
-      guard()
-      const attributes = node.node?.attributes ?? []
-      const attr = Object.fromEntries(Array.from({ length: attributes.length / 2 }, (_, index) => attributes.slice(index * 2, index * 2 + 2)))
-      if (node.node?.nodeName !== 'INPUT' || attr.type?.toLowerCase() !== 'file' || Object.hasOwn(attr, 'webkitdirectory')) {
-        throw new Error('upload target must be a regular HTML file input, not a directory picker')
+      if (entry.input) {
+        await entry.input.check()
+        guard()
+      } else {
+        const node = await command('DOM.describeNode', { backendNodeId: entry.backendNodeId })
+        guard()
+        const attributes = node.node?.attributes ?? []
+        const attr = Object.fromEntries(Array.from({ length: attributes.length / 2 }, (_, index) => attributes.slice(index * 2, index * 2 + 2)))
+        if (node.node?.nodeName !== 'INPUT' || attr.type?.toLowerCase() !== 'file' || Object.hasOwn(attr, 'webkitdirectory')) {
+          throw new Error('upload target must be a regular HTML file input, not a directory picker')
+        }
       }
       if (get(id, 'upload') !== entry) throw new Error('upload request changed')
       pending.delete(id)
       // 一次性消耗已审核请求；失败可能已产生页面效果，不把它恢复为可重复上传的授权。
       remember(entry.request, 'upload-dispatched')
-      await command('DOM.setFileInputFiles', { backendNodeId: entry.backendNodeId, files }, () => {
+      const beforeDispatch = () => {
         guard()
         if (!capabilities.files || !capabilities.requests) throw new Error('file or request component disabled before upload dispatch')
         if (entry.version !== version()) throw new Error('page changed before upload dispatch')
-      })
+      }
+      if (entry.input) {
+        beforeDispatch()
+        try { await entry.input.select(files) } finally { await entry.input.dispose() }
+      } else await command('DOM.setFileInputFiles', { backendNodeId: entry.backendNodeId, files }, beforeDispatch)
       guard()
       return { id, files: files.length }
     },

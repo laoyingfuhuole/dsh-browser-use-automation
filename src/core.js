@@ -1,9 +1,14 @@
 import { HostClient } from './client.js'
+import { PlaywrightClient } from './playwright-client.js'
 
 export class BrowserCore {
   constructor(config = {}, client) {
     this.config = config
-    this.client = client ?? new HostClient({
+    this.backend = config.backend ?? process.env.BROWSER_USE_BACKEND ?? 'playwright'
+    if (!['playwright', 'electron'].includes(this.backend)) throw new Error('backend must be playwright or electron')
+    const Client = this.backend === 'playwright' ? PlaywrightClient : HostClient
+    this.client = client ?? new Client({
+      ...config,
       width: Number.isInteger(config.width) && config.width > 0 ? config.width : 1400,
       height: Number.isInteger(config.height) && config.height > 0 ? config.height : 900,
       components: [],
@@ -39,6 +44,6 @@ export class BrowserCore {
     if (this.disposed) return
     this.disposed = true
     for (const lease of this.leases.values()) lease.dispose()
-    this.client.dispose()
+    return this.client.dispose()
   }
 }

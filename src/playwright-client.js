@@ -1,0 +1,298 @@
+import { createHash } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import definitions from './components.json' with { type: 'json' }
+import { verifyInstallation } from './integrity.js'
+import { DownloadStore } from './playwright-downloads.js'
+import { createPage, untilAborted } from './playwright-page.js'
+
+function absolute(name, value) {
+  if (!isAbsolute(value)) throw new Error(name + ' must be an absolute path')
+  return value
+}
+
+export function launchSettings(config = {}, env = process.env, platform = process.platform) {
+  const channel = config.channel ?? env.BROWSER_USE_CHANNEL ?? (platform === 'win32' ? 'msedge' : 'chrome')
+  if (!['chrome', 'msedge'].includes(channel)) throw new Error('browser channel must be chrome or msedge')
+  const executablePath = env.BROWSER_USE_EXECUTABLE_PATH
+  if (executablePath !== undefined) absolute('BROWSER_USE_EXECUTABLE_PATH', executablePath)
+  const headless = config.headless ?? ({ '1': true, '0': false }[env.BROWSER_USE_HEADLESS ?? '1'])
+  if (typeof headless !== 'boolean') throw new Error('headless must be boolean or BROWSER_USE_HEADLESS must be 0 or 1')
+  const { width = 1400, height = 900 } = config
+  const home = join(env.DSH_HOME || join(homedir(), '.dsh'), 'browser-use')
+  const mode = env.BROWSER_USE_SESSION_MODE ?? 'conversation'
+  if (!['conversation', 'isolated'].includes(mode)) throw new Error('Playwright supports conversation profiles or isolated temporary profiles. Select the Electron backend for shared cross-conversation login.')
+  return {
+    root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright', channel),
+    downloadDir: absolute('BROWSER_USE_DOWNLOAD_DIR', env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads')),
+    mode,
+    options: {
+      ...(executablePath ? { executablePath } : { channel }), headless, chromiumSandbox: true,
+      viewport: headless ? { width, height } : null,
+      args: ['--window-size=' + width + ',' + height],
+      acceptDownloads: false, permissions: [], timeout: 25_000,
+    },
+  }
+}
+
+function installPageUI() {
+  Object.defineProperty(window, 'print', { value: () => { void window.__dshPageRequest('print').catch(() => {}) } })
+  for (const name of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) {
+    if (typeof window[name] !== 'function') continue
+    Object.defineProperty(window, name, { value: async () => {
+      await window.__dshPageRequest('unsupported')
+      throw new DOMException('File System Access pickers are unavailable', 'NotAllowedError')
+    } })
+  }
+}
+
+class Conversation {
+  constructor(client, id) {
+    this.client = client
+    this.id = id
+    this.tabs = new Map()
+    this.pages = new Map()
+    this.lifetime = new AbortController()
+    this.tabQueue = Promise.resolve()
+    this.tabTargets = new Map()
+    this.ready = this.start()
+    this.ready.catch(() => {})
+  }
+
+  adopt(page) {
+    if (this.pages.has(page)) return this.pages.get(page)
+    const tab = createPage(page, this, this.client)
+    this.pages.set(page, tab)
+    this.tabs.set(tab.id, tab)
+    this.active = tab
+    return tab
+  }
+
+  remove(tab) {
+    this.pages.delete(tab.page)
+    this.tabs.delete(tab.id)
+    for (const [target, pageId] of this.tabTargets) if (pageId === tab.pageTargetId) this.tabTargets.delete(target)
+    if (this.active === tab) this.active = [...this.tabs.values()].at(-1)
+    if (!this.active && !this.lifetime.signal.aborted) {
+      // Chrome on macOS can stay alive after its last native window is closed.
+      void this.client.close(this).catch(() => {})
+    }
+  }
+
+  async start() {
+    verifyInstallation()
+    const { mode, root, options } = this.client.settings
+    const digest = createHash('sha256').update(this.id).digest('hex')
+    const profile = mode === 'isolated' ? '' : join(root, digest)
+    const { chromium } = await import('playwright-core')
+    this.lifetime.signal.throwIfAborted()
+    if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
+    let context
+    try {
+      context = await chromium.launchPersistentContext(profile, options)
+    } catch (cause) {
+      throw new Error('Could not start ' + (options.executablePath || options.channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
+    }
+    this.context = context
+    context.once('close', () => {
+      this.lifetime.abort(new Error('browser closed'))
+      this.downloads?.dispose()
+      this.client.forget(this)
+    })
+    try {
+      this.lifetime.signal.throwIfAborted()
+      context.on('page', page => this.adopt(page))
+      await context.exposeBinding('__dshPageRequest', ({ page, frame }, kind) => {
+        if (!['print', 'unsupported'].includes(kind)) return
+        this.pages.get(page)?.ui.add(kind, { url: frame.url().slice(0, 2048), message: kind === 'print' ? '网页请求打印，请使用 browser_use_pdf。' : '不支持文件系统选择器。' })
+      })
+      await context.addInitScript(installPageUI)
+      for (const page of context.pages()) this.adopt(page)
+      if (!this.active) this.adopt(await context.newPage())
+      const browserSession = await context.browser().newBrowserCDPSession()
+      this.browserSession = browserSession
+      this.downloads = await this.client.downloads.attach(browserSession, this.id, () => this.client.groups.has('files') && !this.lifetime.signal.aborted)
+      await this.active.ready
+      this.lifetime.signal.throwIfAborted()
+    } catch (error) {
+      await context.close().catch(() => {})
+      throw error
+    }
+  }
+
+  target(id) {
+    const tab = id === undefined ? this.active : this.tabs.get(id)
+    if (!tab) throw new Error('unknown or closed browser tab')
+    return tab
+  }
+
+  async selectedTab() {
+    if (this.tabs.size < 2 || this.client.settings.options.headless) return this.target()
+    const session = this.browserSession
+    const { targetInfos } = await session.send('Target.getTargets', { filter: [{ type: 'tab' }] })
+    const selected = targetInfos.filter(info => info.embedderData?.tabActive)
+    // Older Chromium and multiple user-created windows may not identify a unique active tab.
+    if (selected.length !== 1) return this.target()
+    const targetId = selected[0].targetId
+    let pageId = this.tabTargets.get(targetId)
+    if (!pageId) {
+      // A native tab and its Playwright Page have different target IDs. Resolve the
+      // parent/child relationship once without relying on URLs, titles or page scripts.
+      const { sessionId } = await session.send('Target.attachToTarget', { targetId })
+      const linked = Promise.withResolvers()
+      const receive = event => {
+        if (event.sessionId !== sessionId) return
+        const message = JSON.parse(event.message)
+        if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'page') {
+          linked.resolve(message.params.targetInfo.targetId)
+        } else if (message.id === 1) linked.resolve(undefined)
+      }
+      session.on('Target.receivedMessageFromTarget', receive)
+      try {
+        await session.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({
+          id: 1, method: 'Target.setAutoAttach',
+          params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'page' }] },
+        }) })
+        pageId = await untilAborted(linked.promise, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(2000)]))
+      } finally {
+        session.off('Target.receivedMessageFromTarget', receive)
+        await session.send('Target.detachFromTarget', { sessionId }).catch(() => {})
+      }
+      if (pageId) this.tabTargets.set(targetId, pageId)
+    }
+    for (const tab of this.tabs.values()) {
+      await tab.ready
+      if (tab.pageTargetId === pageId) {
+        this.active = tab
+        return tab
+      }
+    }
+    return this.target()
+  }
+
+  async tabAction(action, id, first, signal) {
+    const task = this.tabQueue.then(async () => {
+      signal.throwIfAborted()
+      if (action === 'new' && !first) this.adopt(await this.context.newPage())
+      else if (action === 'select') {
+        const tab = this.target(id)
+        if (!this.client.settings.options.headless) await tab.page.bringToFront()
+        this.active = tab
+      } else if (action === 'close') {
+        const tab = this.target(id)
+        if (this.tabs.size === 1) this.adopt(await this.context.newPage())
+        signal.throwIfAborted()
+        await tab.page.close()
+      }
+      if (action === 'list') await this.selectedTab()
+      const tabs = await Promise.all([...this.tabs.values()].map(tab => tab.describe()))
+      return { activeTabId: this.active?.id ?? '', tabs }
+    })
+    this.tabQueue = task.catch(() => {})
+    return task
+  }
+
+  async close() {
+    this.lifetime.abort(new Error('conversation closed'))
+    await this.ready.catch(() => {})
+    if (this.context) await this.context.close()
+  }
+}
+
+export class PlaywrightClient {
+  constructor(config, env = process.env) {
+    this.settings = launchSettings(config, env)
+    this.downloads = new DownloadStore(this.settings.downloadDir, env)
+    this.conversations = new Map()
+    this.closing = new Map()
+    this.groups = new Set()
+    this.disposed = false
+  }
+
+  capabilities() { return { files: this.groups.has('files'), requests: this.groups.has('requests') } }
+
+  configureComponents(groups) {
+    this.groups = new Set(groups)
+    for (const conversation of this.conversations.values()) {
+      for (const tab of conversation.tabs.values()) tab.ui.setEnabled(this.capabilities())
+      if (!this.groups.has('files')) conversation.downloads?.cancel()
+    }
+  }
+
+  forget(conversation) {
+    if (this.conversations.get(conversation.id) === conversation) this.conversations.delete(conversation.id)
+  }
+
+  isReady() { return [...this.conversations.values()].some(c => c.context && !c.lifetime.signal.aborted) }
+
+  close(conversation) {
+    this.forget(conversation)
+    const closing = conversation.close().finally(() => {
+      if (this.closing.get(conversation.id) === closing) this.closing.delete(conversation.id)
+    })
+    this.closing.set(conversation.id, closing)
+    return closing
+  }
+
+  async call(op, args, signal = new AbortController().signal) {
+    signal = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+    signal.throwIfAborted()
+    const { component, conversationId: id, tabId, action } = args
+    if (this.disposed) throw new Error('browser core is disposed')
+    if (typeof id !== 'string' || !id.trim()) throw new Error('missing conversation ID')
+    if (!this.groups.has(component) || !definitions[component]?.operations.includes(op)) throw new Error('browser component disabled or operation unavailable')
+    if (['requests', 'respond', 'upload'].includes(op) && !this.groups.has('requests')) throw new Error('webpage request-handling component disabled')
+    if (op === 'downloads') return { downloads: this.downloads.list(id) }
+    if (this.closing.has(id)) {
+      await untilAborted(this.closing.get(id), signal)
+      return this.call(op, args, signal)
+    }
+    let conversation = this.conversations.get(id)
+    const first = !conversation
+    if (op === 'close' || op === 'reset') {
+      if (conversation) await this.close(conversation)
+      return op === 'reset' ? { reset: true } : { closed: true }
+    }
+    if (op === 'tabs') {
+      if (!['list', 'new', 'select', 'close'].includes(action)) throw new Error('invalid tab action')
+      if (first && action === 'list') return { activeTabId: '', tabs: [] }
+      if (['select', 'close'].includes(action) && (!tabId || first)) throw new Error('unknown or closed browser tab')
+    }
+    if (first) {
+      if (tabId !== undefined) throw new Error('unknown or closed browser tab')
+      if (op === 'requests') return { requests: [], audit: [] }
+      if (op === 'respond' || op === 'upload') throw new Error('stale browser request')
+      conversation = new Conversation(this, id)
+      this.conversations.set(id, conversation)
+      conversation.ready.catch(() => this.forget(conversation))
+    }
+    signal = AbortSignal.any([signal, conversation.lifetime.signal])
+    await untilAborted(conversation.ready, signal)
+    signal.throwIfAborted()
+    if (op === 'tabs') return untilAborted(conversation.tabAction(action, tabId, first, signal), signal)
+    if (op === 'requests') {
+      const result = { requests: [], audit: [] }
+      for (const tab of tabId === undefined ? conversation.tabs.values() : [conversation.target(tabId)]) {
+        const status = tab.ui.status()
+        for (const key of ['requests', 'audit']) result[key].push(...status[key].map(item => ({ ...item, tabId: tab.id })))
+      }
+      return result
+    }
+    if (op === 'upload' || op === 'respond') {
+      const tab = tabId === undefined ? [...conversation.tabs.values()].find(t => t.ui.status().requests.some(r => r.id === args.requestId)) : conversation.target(tabId)
+      if (!tab) throw new Error('stale browser request')
+      if (op === 'respond') return tab.ui.resolve(args.requestId, args.accept, args.value)
+      return tab.ui.upload(args.requestId, args.paths, () => signal.throwIfAborted())
+    }
+    const tab = tabId === undefined ? await conversation.selectedTab() : conversation.target(tabId)
+    signal.throwIfAborted()
+    return tab.run(op, args, signal)
+  }
+
+  dispose() {
+    this.disposed = true
+    for (const conversation of this.conversations.values()) this.close(conversation).catch(() => {})
+    return Promise.allSettled(this.closing.values())
+  }
+}
