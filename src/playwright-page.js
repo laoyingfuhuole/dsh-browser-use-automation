@@ -119,6 +119,10 @@ export function createPage(page, conversation, client) {
       timer.unref()
     })
     await session.send('Page.enable')
+    if (!client.settings.options.headless) {
+      // Receive real native focus transitions when the user switches tabs.
+      await session.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+    }
     tab.pageTargetId = (await send('Target.getTargetInfo')).targetInfo.targetId
   })()
   ready.catch(() => {})
@@ -168,6 +172,9 @@ export function createPage(page, conversation, client) {
   const tab = {
     id, page, ready, ui,
     run(op, args, caller) {
+      // Check both on arrival and at dispatch. A blocked renderer may hold the
+      // queue until approval; calls made during the dialog must not run afterward.
+      ui.assertUnblocked()
       const interrupt = new AbortController()
       const signal = AbortSignal.any([caller, lifetime.signal, interrupt.signal])
       const result = queue.then(async () => {

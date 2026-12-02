@@ -1,7 +1,8 @@
 // Chromium reports byte counts before Playwright exposes a finished Download stream.
 // Stage by browser-generated GUID, then publish only a verified, within-budget file.
-import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import quota from '../host/download-quota.cjs'
 
 export class DownloadStore {
@@ -13,8 +14,13 @@ export class DownloadStore {
     this.staging = new Set()
   }
 
+  outputDirectory() {
+    if (!isAbsolute(this.root)) throw new Error('BROWSER_USE_DOWNLOAD_DIR must be an absolute directory path')
+    return this.root
+  }
+
   available() {
-    return quota.remainingDiskBudget(this.root, this.limits.directoryBytes, [
+    return quota.remainingDiskBudget(this.outputDirectory(), this.limits.directoryBytes, [
       ...this.active.values(), ...[...this.staging].map(directory => ({ directory, budget: 0 })),
     ])
   }
@@ -24,9 +30,9 @@ export class DownloadStore {
   }
 
   async attach(session, id, enabled) {
-    mkdirSync(this.root, { recursive: true })
-    const staging = mkdtempSync(join(this.root, '.incoming-'))
-    this.staging.add(staging)
+    // Chromium accepts the destination before it exists. Touch disk only when a
+    // download starts, so browsing works even if this volume is unavailable.
+    const staging = isAbsolute(this.root) ? join(this.root, '.incoming-' + randomUUID()) : undefined
     const jobs = new Map()
     const cancel = guid => session.send('Browser.cancelDownload', { guid }).catch(() => {})
     const trim = () => {
@@ -42,7 +48,7 @@ export class DownloadStore {
       if (!job) return
       jobs.delete(guid)
       this.active.delete(guid)
-      const source = join(staging, guid)
+      const source = staging && join(staging, guid)
       try {
         if (error || job.entry.error) throw new Error(job.entry.error || error)
         const size = statSync(source).size
@@ -54,7 +60,7 @@ export class DownloadStore {
         Object.assign(job.entry, { state: 'failed', error: failure.message })
         try {
           if (job.directory) rmSync(job.directory, { recursive: true, force: true })
-          rmSync(source, { force: true })
+          if (source && existsSync(source)) rmSync(source, { force: true })
         } catch (error) { job.entry.error += ': ' + error.message }
       }
       trim()
@@ -71,9 +77,9 @@ export class DownloadStore {
       try {
         if (!enabled()) throw new Error('file component disabled')
         if (this.active.size >= this.limits.concurrent) throw new Error('concurrent download limit reached')
-        job.budget = Math.min(this.available(), this.limits.fileBytes)
-        if (!job.budget) throw new Error('download directory budget exhausted')
-        job.directory = mkdtempSync(join(this.root, 'download-'))
+        const root = this.outputDirectory()
+        mkdirSync(staging, { recursive: true, mode: 0o700 })
+        job.directory = mkdtempSync(join(root, 'download-'))
         this.active.set(guid, job)
       } catch (failure) {
         entry.error = failure.message
@@ -84,19 +90,30 @@ export class DownloadStore {
       const job = jobs.get(guid)
       if (!job) return
       Object.assign(job.entry, { receivedBytes, totalBytes })
-      if (!job.entry.error && Math.max(receivedBytes, totalBytes) > job.budget) {
-        job.entry.error = 'download exceeded its byte budget'
-        void cancel(guid)
+      // downloadWillBegin has no content length. Reserve a concurrency slot there
+      // and charge bytes on the first informative progress event. Unknown-length
+      // streams retain a conservative reservation until Chromium supplies a total.
+      if (!job.entry.error && (receivedBytes > 0 || totalBytes > 0 || state === 'completed')) {
+        try {
+          if (!job.budget) {
+            const available = this.available()
+            if (!available || totalBytes > available) throw new Error('download directory budget exhausted')
+            job.budget = Math.min(available, this.limits.fileBytes)
+          }
+          if (Math.max(receivedBytes, totalBytes) > job.budget) throw new Error('download exceeded its byte budget')
+          if (totalBytes > 0) job.budget = Math.max(receivedBytes, totalBytes)
+        } catch (error) {
+          job.entry.error = error.message
+          void cancel(guid)
+        }
       }
       if (state !== 'inProgress') finish(guid, state === 'completed' ? undefined : state)
     })
-    try {
-      await session.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: staging, eventsEnabled: true })
-    } catch (error) {
-      this.staging.delete(staging)
-      rmSync(staging, { recursive: true, force: true })
-      throw error
-    }
+    await session.send('Browser.setDownloadBehavior', {
+      ...(staging ? { behavior: 'allowAndName', downloadPath: staging } : { behavior: 'deny' }),
+      eventsEnabled: true,
+    })
+    if (staging) this.staging.add(staging)
     const stagingDirs = this.staging
     return {
       cancel() {
@@ -108,7 +125,11 @@ export class DownloadStore {
       dispose() {
         for (const guid of jobs.keys()) finish(guid, 'browser closed')
         stagingDirs.delete(staging)
-        rmSync(staging, { recursive: true, force: true })
+        try {
+          if (staging && existsSync(staging)) rmSync(staging, { recursive: true, force: true })
+        } catch (error) {
+          console.error('Could not clean up browser download staging directory:', error.message)
+        }
       },
     }
   }

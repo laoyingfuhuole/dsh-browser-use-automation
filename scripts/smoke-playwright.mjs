@@ -34,17 +34,28 @@ try {
 const { apply } = await import('../index.js')
 const { mountComponent } = await import('../src/component.js')
 const directory = mkdtempSync(join(tmpdir(), 'dsh-playwright-smoke-'))
+const partBytes = 512 * 1024
 Object.assign(process.env, {
   DSH_HOME: directory, BROWSER_USE_USER_DATA_DIR: directory, BROWSER_USE_DOWNLOAD_DIR: join(directory, 'downloads'),
   BROWSER_USE_SESSION_MODE: 'conversation',
+  BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: String(2 * partBytes), BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES: String(2 * partBytes),
 })
 const fixture = `<!doctype html><meta charset="utf-8"><title>DSH Playwright 验证</title>
 <h1>浏览器操作验证</h1><p>这是在本机提供的测试页。</p>
 <label>消息 <input id="message"></label><button id="commit" onclick="out.textContent=message.value">保存</button>
 <output id="out"></output><a id="popup" href="/next" target="_blank">新标签</a>
 <button id="dialog" onclick="out.textContent=prompt('请输入备注','')">备注</button>
+<a id="concurrent" href="/concurrent" download>并发下载</a>
 <input type="file" id="upload"><a id="download" href="/file" download>下载</a>`
+const heldDownloads = new Set()
 const server = createServer((req, res) => {
+  if (req.url === '/concurrent') {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="part.bin"', 'Content-Length': partBytes })
+    res.write(Buffer.alloc(4096))
+    heldDownloads.add(res)
+    res.once('close', () => heldDownloads.delete(res))
+    return
+  }
   if (req.url === '/file') {
     res.writeHead(200, { 'Content-Disposition': 'attachment; filename="fixture.txt"', 'Content-Type': 'application/octet-stream' })
     return res.end('download fixture')
@@ -80,7 +91,20 @@ async function poll(check) {
 }
 try {
   apply(ctx, { backend: 'playwright' })
-  for (const group of ['basic', 'read', 'files', 'requests', 'eval']) mountComponent(ctx, group)
+  mountComponent(ctx, 'basic')
+  const downloadDir = process.env.BROWSER_USE_DOWNLOAD_DIR
+  writeFileSync(downloadDir, 'a regular file in place of the configured download directory')
+  const initial = await call('open', { url: origin }, 'bad-directory')
+  for (const group of ['read', 'files', 'requests', 'eval']) mountComponent(ctx, group)
+  await call('click', { ref: initial.elements.find(el => el.selector === '#download').ref }, 'bad-directory')
+  const failed = await poll(async () => (await call('downloads', {}, 'bad-directory')).downloads.find(d => d.state === 'failed'))
+  assert.ok(failed.error.includes(downloadDir), failed.error)
+  assert.equal((await call('state', {}, 'bad-directory')).title, initial.title)
+  rmSync(downloadDir)
+  await call('click', { ref: initial.elements.find(el => el.selector === '#download').ref }, 'bad-directory')
+  const recovered = await poll(async () => (await call('downloads', {}, 'bad-directory')).downloads.find(d => d.state === 'completed'))
+  rmSync(recovered.path)
+  await call('close', {}, 'bad-directory')
   assert.equal(registry.size, 24)
   assert.deepEqual((await call('tabs', { action: 'list' })).tabs, [])
   const start = performance.now()
@@ -110,6 +134,22 @@ try {
   assert.equal((await call('read', { cursor: read.nextCursor, tabId })).offset, 3)
   const shot = await call('screenshot', { tabId })
   assert.equal(readFileSync(shot.path).readUInt16BE(), 0xffd8)
+  const second = await call('open', { url: origin }, 'quota-B')
+  await call('click', { ref: ref('#concurrent'), tabId })
+  await poll(async () => (await call('downloads')).downloads.some(d => d.totalBytes === partBytes && d.state === 'progressing'))
+  await call('click', { ref: second.elements.find(el => el.selector === '#concurrent').ref }, 'quota-B')
+  try {
+    await poll(async () => (await call('downloads', {}, 'quota-B')).downloads.some(d => d.totalBytes === partBytes || d.error))
+  } finally {
+    for (const response of heldDownloads) response.end(Buffer.alloc(partBytes - 4096))
+  }
+  for (const id of ['A', 'quota-B']) {
+    const part = await poll(async () => (await call('downloads', {}, id)).downloads.find(d => d.state !== 'progressing'))
+    assert.equal(part.state, 'completed', part.error)
+    assert.equal(readFileSync(part.path).length, partBytes)
+    rmSync(part.path)
+  }
+  await call('close', {}, 'quota-B')
   const pdf = await call('pdf', { tabId })
   assert.equal(readFileSync(pdf.path).subarray(0, 5).toString(), '%PDF-')
 
@@ -117,6 +157,20 @@ try {
   const tabs = await poll(async () => { const value = await call('tabs', { action: 'list' }); return value.tabs.length === 2 && value })
   const other = tabs.tabs.find(tab => tab.id !== tabId)
   assert.equal(other.url, origin + '/next')
+  assert.equal(tabs.activeTabId, other.id)
+  // Open a second popup from the now-background first page.
+  await call('click', { ref: ref('#popup'), tabId })
+  const three = await poll(async () => { const value = await call('tabs', { action: 'list' }); return value.tabs.length === 3 && value })
+  assert.equal(three.activeTabId, other.id)
+  assert.equal((await call('snapshot')).tabId, other.id)
+  const backgroundPopup = three.tabs.find(tab => tab.id !== tabId && tab.id !== other.id)
+  if (!core.client.settings.options.headless) {
+    await conversation.target(other.id).page.bringToFront()
+    await poll(async () => (await call('tabs', { action: 'list' })).activeTabId === other.id)
+    await conversation.target(backgroundPopup.id).page.bringToFront()
+    assert.equal((await call('snapshot')).tabId, backgroundPopup.id)
+  }
+  await call('tabs', { action: 'close', tabId: backgroundPopup.id })
   await call('tabs', { action: 'select', tabId })
   await call('tabs', { action: 'close', tabId: other.id })
   const manual = await conversation.context.newPage()
@@ -136,11 +190,19 @@ try {
   assert.equal((await call('eval', { expression: "navigator.permissions.query({name:'geolocation'}).then(p => p.state)", tabId })).value, 'denied')
 
   const pending = async kind => poll(async () => (await call('requests')).requests.find(r => r.kind === kind))
-  await assert.rejects(call('click', { ref: ref('#dialog'), tabId }), /pending/)
+  // Synchronous prompt() holds the page operation until the approval arrives.
+  await assert.rejects(call('eval', { expression: "document.querySelector('#dialog').click()", tabId }), /pending/)
   const dialog = await pending('prompt')
   assert.equal(dialog.url, origin + '/')
+  const duringDialog = call('eval', { expression: 'window.unexpectedAction = true', tabId })
+  // Release the real modal even on failure, so a queued command cannot hang the test.
+  const outcome = await Promise.race([
+    duringDialog.then(() => 'executed', error => error.message),
+    sleep(1000, 'still queued'),
+  ])
   assert.equal((await call('respond', { requestId: dialog.id, accept: true, value: '已批准' })).accepted, true)
-  assert.equal((await call('assert', { js: "out.textContent === '已批准'", tabId })).pass, true)
+  assert.match(outcome, /request is pending/)
+  assert.equal((await call('assert', { js: "out.textContent === '已批准' && !window.unexpectedAction", tabId })).pass, true)
   await assert.rejects(call('click', { ref: ref('#upload'), tabId }), /pending/)
   const upload = await pending('upload')
   const file = join(directory, 'upload.txt')
@@ -149,7 +211,7 @@ try {
   assert.ok(approvals.some(detail => detail.includes(file)))
   assert.equal((await call('assert', { js: "upload.files[0]?.name === 'upload.txt'", tabId })).pass, true)
   await call('click', { ref: ref('#download'), tabId })
-  const download = await poll(async () => (await call('downloads')).downloads.find(d => d.state === 'completed' || d.error))
+  const download = await poll(async () => (await call('downloads')).downloads.find(d => d.filename === 'fixture.txt' && (d.state === 'completed' || d.error)))
   assert.equal(download.state, 'completed', download.error)
   assert.equal(readFileSync(download.path, 'utf8'), 'download fixture')
   await call('open', { url: origin + '/next', tabId })
@@ -173,8 +235,9 @@ try {
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   assert.equal(covered.size, 24)
-  console.log('PASS: all 24 registered browser tools, popup and native tabs, approvals, downloads, PDF, session isolation and login persistence')
+  console.log('PASS: all 24 registered browser tools, background popup routing, modal rejection, download directory recovery and concurrent quotas, PDF and session isolation')
 } finally {
+  for (const response of heldDownloads) response.end()
   await core?.dispose()
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))

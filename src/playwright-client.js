@@ -25,7 +25,7 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   if (!['conversation', 'isolated'].includes(mode)) throw new Error('Playwright supports conversation profiles or isolated temporary profiles. Select the Electron backend for shared cross-conversation login.')
   return {
     root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright', channel),
-    downloadDir: absolute('BROWSER_USE_DOWNLOAD_DIR', env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads')),
+    downloadDir: env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads'),
     mode,
     options: {
       ...(executablePath ? { executablePath } : { channel }), headless, chromiumSandbox: true,
@@ -36,7 +36,12 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   }
 }
 
-function installPageUI() {
+function installPageUI(trackNativeTabs) {
+  if (trackNativeTabs && window === window.top) {
+    const notify = event => { if (event.isTrusted) void window.__dshTabFocusChanged().catch(() => {}) }
+    window.addEventListener('focus', notify)
+    window.addEventListener('blur', notify)
+  }
   Object.defineProperty(window, 'print', { value: () => { void window.__dshPageRequest('print').catch(() => {}) } })
   for (const name of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) {
     if (typeof window[name] !== 'function') continue
@@ -56,6 +61,7 @@ class Conversation {
     this.lifetime = new AbortController()
     this.tabQueue = Promise.resolve()
     this.tabTargets = new Map()
+    this.backgroundPopups = new Set()
     this.ready = this.start()
     this.ready.catch(() => {})
   }
@@ -65,13 +71,24 @@ class Conversation {
     const tab = createPage(page, this, this.client)
     this.pages.set(page, tab)
     this.tabs.set(tab.id, tab)
-    this.active = tab
+    this.active ??= tab
+    page.on('popup', child => {
+      const popup = this.adopt(child)
+      if (this.active === tab) this.active = popup
+      else if (!this.client.settings.options.headless) {
+        // Chrome can activate a background opener's popup in its native tab strip.
+        // Keep the logical selection until a later native switch or explicit select.
+        this.backgroundPopups.add(popup)
+        this.refreshNativeSelection()
+      }
+    })
     return tab
   }
 
   remove(tab) {
     this.pages.delete(tab.page)
     this.tabs.delete(tab.id)
+    this.backgroundPopups.delete(tab)
     for (const [target, pageId] of this.tabTargets) if (pageId === tab.pageTargetId) this.tabTargets.delete(target)
     if (this.active === tab) this.active = [...this.tabs.values()].at(-1)
     if (!this.active && !this.lifetime.signal.aborted) {
@@ -107,7 +124,12 @@ class Conversation {
         if (!['print', 'unsupported'].includes(kind)) return
         this.pages.get(page)?.ui.add(kind, { url: frame.url().slice(0, 2048), message: kind === 'print' ? '网页请求打印，请使用 browser_use_pdf。' : '不支持文件系统选择器。' })
       })
-      await context.addInitScript(installPageUI)
+      if (!options.headless) {
+        await context.exposeBinding('__dshTabFocusChanged', ({ page, frame }) => {
+          if (frame === page.mainFrame() && this.tabs.size > 1) this.refreshNativeSelection()
+        })
+      }
+      await context.addInitScript(installPageUI, !options.headless)
       for (const page of context.pages()) this.adopt(page)
       if (!this.active) this.adopt(await context.newPage())
       const browserSession = await context.browser().newBrowserCDPSession()
@@ -127,8 +149,15 @@ class Conversation {
     return tab
   }
 
+  refreshNativeSelection() {
+    if (this.nativeRefresh || !this.browserSession || this.lifetime.signal.aborted) return
+    this.nativeRefresh = this.selectedTab().catch(() => {}).finally(() => { this.nativeRefresh = undefined })
+  }
+
   async selectedTab() {
     if (this.tabs.size < 2 || this.client.settings.options.headless) return this.target()
+    const previous = this.active
+    const guarded = [...this.backgroundPopups]
     const session = this.browserSession
     const { targetInfos } = await session.send('Target.getTargets', { filter: [{ type: 'tab' }] })
     const selected = targetInfos.filter(info => info.embedderData?.tabActive)
@@ -164,8 +193,10 @@ class Conversation {
     for (const tab of this.tabs.values()) {
       await tab.ready
       if (tab.pageTargetId === pageId) {
-        this.active = tab
-        return tab
+        if (this.active !== previous) return this.target()
+        for (const popup of guarded) if (popup !== tab) this.backgroundPopups.delete(popup)
+        if (!this.backgroundPopups.has(tab)) this.active = tab
+        return this.target()
       }
     }
     return this.target()
@@ -174,10 +205,11 @@ class Conversation {
   async tabAction(action, id, first, signal) {
     const task = this.tabQueue.then(async () => {
       signal.throwIfAborted()
-      if (action === 'new' && !first) this.adopt(await this.context.newPage())
+      if (action === 'new' && !first) this.active = this.adopt(await this.context.newPage())
       else if (action === 'select') {
         const tab = this.target(id)
         if (!this.client.settings.options.headless) await tab.page.bringToFront()
+        this.backgroundPopups.delete(tab)
         this.active = tab
       } else if (action === 'close') {
         const tab = this.target(id)

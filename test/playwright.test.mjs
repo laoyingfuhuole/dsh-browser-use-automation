@@ -88,3 +88,50 @@ test('over-budget and disabled downloads are cancelled and cannot publish an art
   manager.dispose()
   assert.equal(existsSync(calls[0].downloadPath), false)
 })
+
+test('overlapping download starts share quota once Chromium reports their lengths', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-quota-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, {
+    BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES: '32', BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: '32',
+  })
+  const session = Object.assign(new EventEmitter(), { async send() {} })
+  const manager = await store.attach(session, 'A', () => true)
+  const [first, second] = [randomUUID(), randomUUID()]
+  for (const guid of [first, second]) {
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'part.bin' })
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 0, totalBytes: 0, state: 'inProgress' })
+  }
+  const progress = (guid, totalBytes) => session.emit('Browser.downloadProgress', {
+    guid, receivedBytes: 1, totalBytes, state: 'inProgress',
+  })
+  progress(first, 0)
+  assert.equal(store.available(), 0, 'an unknown-length transfer reserves its maximum')
+  progress(first, 16)
+  assert.equal(store.available(), 16)
+  progress(second, 16)
+  assert.equal(store.available(), 0)
+  assert.ok(store.list('A').every(d => !d.error && d.totalBytes === 16))
+  manager.dispose()
+  assert.equal(store.available(), 32)
+})
+
+test('an unusable download directory is diagnosed at file use and does not prevent session setup', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-pw-dir-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const invalid = join(tmp, 'not-a-directory')
+  writeFileSync(invalid, 'fixture')
+  for (const root of [invalid, 'relative/path']) {
+    const store = new DownloadStore(root, {})
+    const session = Object.assign(new EventEmitter(), { async send() {} })
+    const manager = await store.attach(session, 'A', () => true)
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'test.txt' })
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 0, totalBytes: 0, state: 'canceled' })
+    const [failure] = store.list('A')
+    assert.equal(failure.state, 'failed')
+    assert.match(failure.error, /not-a-directory|BROWSER_USE_DOWNLOAD_DIR/)
+    assert.equal(failure.path, undefined)
+    manager.dispose()
+  }
+})
