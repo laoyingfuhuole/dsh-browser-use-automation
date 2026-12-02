@@ -16,6 +16,8 @@
 
 Playwright 按当前选中的网页标签操作。举例来说，模型在 A 填表时，可以给 `browser_use_read` 传 B 的 `tabId` 切过去查资料，再给 `browser_use_type` 传 A 的 `tabId` 和 A 的输入框引用，切回 A 继续填写。插件在同一次调用内完成选标签和操作。省略 `tabId` 会沿用当前标签。同一对话的页面操作按顺序执行，查询下载或待审批请求不会切换页面。
 
+打开网页超过 15 秒、刷新或后退超过 10 秒时，工具会报告超时。如果该页仍在加载，同一标签的后续操作会等到加载完成或失败。这期间可以继续使用其他标签，也可以关闭仍在加载的标签。
+
 在仓库中可运行以下命令。macOS 需要已安装 Google Chrome。验证脚本使用本地 HTTP 页面和临时测试资料，结束后关闭测试窗口。它会加载 DSH 的工具定义，使用测试会话回答审批。macOS 可在仓库执行 `swift scripts/check-playwright-focus.swift`，用系统的前台应用通知和轮询监测完整测试。若要亲自查看窗口，运行 `BROWSER_USE_HEADLESS=0 npm run smoke:playwright`。
 
 ```sh

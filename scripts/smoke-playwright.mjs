@@ -47,8 +47,15 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>DSH Playwright 验�
 <button id="dialog" onclick="out.textContent=prompt('请输入备注','')">备注</button>
 <a id="concurrent" href="/concurrent" download>并发下载</a>
 <input type="file" id="upload"><a id="download" href="/file" download>下载</a>`
+let slowAsset
 const heldDownloads = new Set()
 const server = createServer((req, res) => {
+  if (req.url === '/slow-asset') { slowAsset = res; return }
+  if (req.url === '/slow-form') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    return res.end('<title>慢表单</title><button id="save" disabled>保存</button><img src="/slow-asset">' +
+      '<script>window.addEventListener("load", () => document.querySelector("#save").disabled = false)</script>')
+  }
   if (req.url === '/concurrent') {
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="part.bin"', 'Content-Length': partBytes })
     res.write(Buffer.alloc(4096))
@@ -77,9 +84,9 @@ const ctx = {
   systemPrompt: { section: () => () => {} }, tools: { register: definition => registry.set(definition.name, definition) },
 }
 const covered = new Set()
-const call = (name, args = {}, id = 'A') => {
+const call = (name, args = {}, id = 'A', signal = AbortSignal.timeout(20_000)) => {
   covered.add(name)
-  return registry.get('browser_use_' + name).execute(args, { agent: { id }, signal: AbortSignal.timeout(20_000) })
+  return registry.get('browser_use_' + name).execute(args, { agent: { id }, signal })
 }
 async function poll(check) {
   for (let i = 0; i < 100; i++) {
@@ -89,6 +96,33 @@ async function poll(check) {
   }
   throw new Error('fixture condition timed out')
 }
+async function checkSlowNavigation() {
+  const tool = (name, args, signal) => call(name, args, 'slow-load', signal)
+  const other = await tool('open', { url: origin + '/next' })
+  const tabId = (await tool('tabs', { action: 'new' })).activeTabId
+  const timeout = assert.rejects(tool('open', { tabId, url: origin + '/slow-form' }), /navigation timed out after 15000ms/)
+  await poll(() => slowAsset)
+  // One call arrives before the navigation deadline and another after it.
+  let completed = 0
+  const state = tool('state', {}).then(value => { completed++; return value })
+  const save = timeout.then(() => tool('eval', { tabId, expression: "document.querySelector('#save').disabled" }))
+    .then(value => { completed++; return value })
+  const checkOther = timeout.then(async () => {
+    const otherState = await tool('state', { tabId: other.tabId }, AbortSignal.timeout(3000))
+    assert.equal(otherState.title, '第二页', 'another tab must be usable before the slow form finishes')
+    assert.equal(completed, 0, 'same-tab tools must wait while the form is loading')
+  }).finally(() => {
+    slowAsset.writeHead(204)
+    slowAsset.end()
+  })
+  const [loaded, button] = await Promise.all([state, save, checkOther])
+  assert.equal(loaded.title, '慢表单')
+  assert.equal(loaded.readyState, 'complete')
+  assert.equal(button.value, 'false')
+  assert.equal((await tool('tabs', { action: 'list' })).activeTabId, tabId)
+  await tool('close', {})
+}
+
 try {
   apply(ctx, { backend: 'playwright' })
   mountComponent(ctx, 'basic')
@@ -287,8 +321,9 @@ try {
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
+  await checkSlowNavigation()
   assert.equal(covered.size, 24)
-  console.log('PASS: all 24 browser tools, A/B/A native tab selection, serialized page actions, interrupted input, background popup routing, dialogs, files and session isolation')
+  console.log('PASS: all 24 browser tools, A/B/A native tab selection, serialized page actions, navigation timeout ordering across tabs, interrupted input, background popup routing, dialogs, files and session isolation')
 } finally {
   for (const response of heldDownloads) response.end()
   await core?.dispose()

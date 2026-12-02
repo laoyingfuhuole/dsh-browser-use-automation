@@ -33,6 +33,7 @@ export function createPage(page, conversation, client) {
   let version = 0
   let active
   let queue = Promise.resolve()
+  let deferred
   let session
   let actions
   const assertLive = () => lifetime.signal.throwIfAborted()
@@ -153,17 +154,30 @@ export function createPage(page, conversation, client) {
       case 'navigate':
       case 'reload':
       case 'back': {
+        const job = active
+        const timeoutMs = op === 'navigate' ? 15_000 : 10_000
+        // Report the deadline to the caller, but keep the original Playwright
+        // navigation alive in this tab's queue until it loads, fails or closes.
+        const options = { waitUntil: 'load', timeout: 0 }
+        const timer = setTimeout(() => job.interrupt.abort(new DOMException(
+          `navigation timed out after ${timeoutMs}ms; this tab may still be loading`, 'TimeoutError',
+        )), timeoutMs)
+        job.navigating = true
         let response
-        const options = { waitUntil: 'load', timeout: op === 'navigate' ? 15_000 : 10_000 }
-        if (op === 'navigate') {
-          if (!['http:', 'https:', 'data:'].includes(new URL(args.url).protocol)) throw new Error('unsupported URL protocol')
-          response = await page.goto(args.url, options)
-        } else if (op === 'reload') response = await page.reload(options)
-        else {
-          const history = await send('Page.getNavigationHistory')
-          if (!history.currentIndex) throw new Error('no previous page in this tab history')
-          assertOperation()
-          response = await page.goBack(options)
+        try {
+          if (op === 'navigate') {
+            if (!['http:', 'https:', 'data:'].includes(new URL(args.url).protocol)) throw new Error('unsupported URL protocol')
+            response = await page.goto(args.url, options)
+          } else if (op === 'reload') response = await page.reload(options)
+          else {
+            const history = await send('Page.getNavigationHistory')
+            if (!history.currentIndex) throw new Error('no previous page in this tab history')
+            assertOperation()
+            response = await page.goBack(options)
+          }
+        } finally {
+          clearTimeout(timer)
+          job.navigating = false
         }
         assertOperation()
         if (response?.status() >= 400) throw new Error('navigation failed: HTTP ' + response.status())
@@ -191,6 +205,20 @@ export function createPage(page, conversation, client) {
       if (active?.op === 'type') {
         active.interrupt.abort(new Error('Selected tab changed during input. Inspect the field before continuing.'))
       }
+    },
+    deferDuringNavigation(resume, caller) {
+      if (!active?.navigating && !deferred) return
+      const signal = AbortSignal.any([caller, lifetime.signal])
+      // Preserve arrival order, even if an earlier deferred operation starts
+      // another navigation and reports its own timeout before the load finishes.
+      const result = (deferred ?? Promise.resolve()).then(() => queue).then(() => {
+        signal.throwIfAborted()
+        return resume()
+      })
+      const clear = () => { if (deferred === tail) deferred = undefined }
+      const tail = result.then(clear, clear)
+      deferred = tail
+      return untilAborted(result, signal)
     },
     run(op, args, caller) {
       // Check both on arrival and at dispatch. A blocked renderer may hold the

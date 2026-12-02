@@ -207,15 +207,12 @@ class Conversation {
     }
   }
 
-  async selectForAction(id, signal) {
-    const native = await this.syncNativeSelection()
+  async activate(tab, native, signal) {
     signal.throwIfAborted()
-    const tab = this.target(id)
     if (native !== tab) await tab.page.bringToFront()
     this.backgroundPopups.delete(tab)
     this.setActive(this.target(tab.id))
     signal.throwIfAborted()
-    return tab
   }
 
   enqueue(signal, perform) {
@@ -227,7 +224,7 @@ class Conversation {
     return untilAborted(task, signal)
   }
 
-  runPage(op, args, signal) {
+  async runPage(op, args, signal) {
     // A queued action must not outlive a dialog it encountered. An implicit
     // target can still change if an earlier queued call selects another tab.
     const tabAtArrival = this.target(args.tabId)
@@ -236,18 +233,33 @@ class Conversation {
       if (args.tabId !== undefined) throw error
       blockedAtArrival = error
     }
-    return this.enqueue(signal, async () => {
-      const tab = await this.selectForAction(args.tabId, signal)
+    const outcome = await this.enqueue(signal, async () => {
+      const native = await this.syncNativeSelection()
+      const tab = this.target(args.tabId)
       if (blockedAtArrival && tab === tabAtArrival) throw blockedAtArrival
-      return tab.run(op, args, signal)
+      tab.ui.assertUnblocked()
+      const perform = async selected => {
+        await this.activate(tab, selected, signal)
+        return tab.run(op, args, signal)
+      }
+      // A slow tab must not hold the conversation's selection lock. Reacquire
+      // that lock and select the original target when its page queue is ready.
+      const deferred = tab.deferDuringNavigation(
+        () => this.enqueue(signal, async () => perform(await this.syncNativeSelection())), signal,
+      )
+      if (deferred) return { deferred }
+      return { value: await perform(native) }
     })
+    return outcome.deferred ?? outcome.value
   }
 
   tabAction(action, id, first, signal) {
     return this.enqueue(signal, async () => {
       if (action === 'new' && !first) this.setActive(this.adopt(await this.context.newPage()))
-      else if (action === 'select') await this.selectForAction(id, signal)
-      else if (action === 'close') {
+      else if (action === 'select') {
+        const native = await this.syncNativeSelection()
+        await this.activate(this.target(id), native, signal)
+      } else if (action === 'close') {
         const tab = this.target(id)
         if (this.tabs.size === 1) this.adopt(await this.context.newPage())
         signal.throwIfAborted()

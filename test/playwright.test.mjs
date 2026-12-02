@@ -65,6 +65,89 @@ test('cancelled waits return immediately while the underlying operation settles'
   operation.reject(new Error('backend disconnected'))
 })
 
+function pendingNavigation() {
+  const started = Promise.withResolvers()
+  const load = Promise.withResolvers()
+  function navigate(options) { started.resolve(options); return load.promise }
+  const cdp = Object.assign(new EventEmitter(), { async send(method) {
+    if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page-a' } }
+    if (method === 'Page.getNavigationHistory') return { currentIndex: 1 }
+    assert.equal(method, 'Page.enable', 'unexpected CDP command: ' + method)
+  } })
+  const page = Object.assign(new EventEmitter(), {
+    context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
+    goto: (_url, options) => navigate(options), reload: navigate, goBack: navigate,
+  })
+  const tab = createPage(page, { remove() {} }, {
+    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
+  })
+  return { tab, page, started: started.promise, load }
+}
+
+for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 10000]]) {
+  test(op + ' reports its deadline while queued work waits for the actual navigation', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { tab, started, load } = pendingNavigation()
+    const signal = new AbortController().signal
+    const timeout = assert.rejects(tab.run(op, { url: 'https://example.test/' }, signal),
+      new RegExp('navigation timed out after ' + timeoutMs + 'ms'))
+    assert.deepEqual(await started, { waitUntil: 'load', timeout: 0 })
+    t.mock.timers.tick(timeoutMs)
+    await timeout
+    const order = []
+    const first = tab.deferDuringNavigation(() => order.push(1), signal)
+    const cancelled = new AbortController()
+    const skipped = tab.deferDuringNavigation(() => order.push(2), cancelled.signal)
+    const last = tab.deferDuringNavigation(() => order.push(3), signal)
+    cancelled.abort(new Error('cancel queued work'))
+    await assert.rejects(skipped, /cancel queued work/)
+    assert.deepEqual(order, [])
+    if (op === 'reload') load.reject(new Error('navigation failed'))
+    else load.resolve(null)
+    await Promise.all([first, last])
+    assert.deepEqual(order, [1, 3])
+    assert.equal(tab.deferDuringNavigation(() => assert.fail('no pending navigation'), signal), undefined)
+  })
+}
+
+test('a queued reload can itself time out without releasing later page operations', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { tab, page, started, load } = pendingNavigation()
+  const signal = new AbortController().signal
+  const openTimeout = assert.rejects(tab.run('navigate', { url: 'https://example.test/' }, signal), /timed out/)
+  await started
+  t.mock.timers.tick(15000)
+  await openTimeout
+
+  const reloading = Promise.withResolvers()
+  const secondLoad = Promise.withResolvers()
+  page.reload = () => { reloading.resolve(); return secondLoad.promise }
+  const reloadTimeout = assert.rejects(tab.deferDuringNavigation(() => tab.run('reload', {}, signal), signal), /timed out/)
+  let inspected = false
+  const state = tab.deferDuringNavigation(() => { inspected = true }, signal)
+  load.resolve(null)
+  await reloading.promise
+  t.mock.timers.tick(10000)
+  await reloadTimeout
+  assert.equal(inspected, false)
+  secondLoad.resolve(null)
+  await state
+  assert.equal(inspected, true)
+})
+
+test('closing a tab with a cancelled navigation rejects its waiting operations', async () => {
+  const { tab, page, started, load } = pendingNavigation()
+  const caller = new AbortController()
+  const opened = tab.run('navigate', { url: 'https://example.test/' }, caller.signal)
+  await started
+  caller.abort(new Error('user cancelled'))
+  await assert.rejects(opened, /user cancelled/)
+  const waiting = tab.deferDuringNavigation(() => assert.fail('closed page ran a queued command'), new AbortController().signal)
+  page.emit('close')
+  await assert.rejects(waiting, /tab closed/)
+  load.reject(new Error('target closed'))
+})
+
 test('switching tabs between chord keys releases only the modifier that reached the original tab', async () => {
   const events = []
   const cdp = Object.assign(new EventEmitter(), { async send(method, params) {
