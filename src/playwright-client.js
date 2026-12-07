@@ -5,7 +5,7 @@ import definitions from './components.json' with { type: 'json' }
 import { BrowserHost } from './playwright-browser.js'
 import { DownloadStore } from './playwright-downloads.js'
 import { createPage, untilAborted } from './playwright-page.js'
-import shared from '../host/page-actions.cjs'
+import { inputErrorMessage } from './page-actions.js'
 
 function absolute(name, value) {
   if (!isAbsolute(value)) throw new Error(name + ' must be an absolute path')
@@ -308,7 +308,10 @@ export class PlaywrightClient {
     if (this.conversations.get(conversation.id) === conversation) this.conversations.delete(conversation.id)
   }
 
-  isReady() { return [...this.conversations.values()].some(c => c.context && !c.lifetime.signal.aborted) }
+  isReady(id) {
+    const conversation = this.conversations.get(id)
+    return Boolean(conversation?.context && !conversation.lifetime.signal.aborted)
+  }
 
   close(conversation) {
     this.forget(conversation)
@@ -372,7 +375,7 @@ export class PlaywrightClient {
     const job = {}
     try { return await conversation.runPage(op, args, signal, job) } catch (error) {
       if (!job.inputProgress) throw error
-      throw new Error(shared.inputErrorMessage(error, job.inputProgress), { cause: error })
+      throw new Error(inputErrorMessage(error, job.inputProgress), { cause: error })
     }
   }
 

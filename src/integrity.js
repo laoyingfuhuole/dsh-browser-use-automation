@@ -10,12 +10,11 @@ import { fileURLToPath } from 'node:url'
 const root = new URL('../', import.meta.url)
 const manifestUrl = new URL('integrity.json', root)
 const RUNTIME_FILES = new Set([
-  'package.json', 'index.js', 'src/client.js', 'src/runtime.js', 'src/tools.js', 'src/integrity.js',
-  'src/playwright-client.js', 'src/playwright-page.js', 'src/playwright-browser.js', 'src/playwright-downloads.js', 'host/page-actions.cjs',
+  'package.json', 'index.js', 'src/tools.js', 'src/integrity.js', 'cordis.patch.yml',
+  'src/playwright-client.js', 'src/playwright-page.js', 'src/playwright-browser.js', 'src/playwright-downloads.js',
+  'src/page-actions.js', 'src/page-requests.js', 'src/download-quota.js',
   'src/core.js', 'src/component.js', 'src/components.json', 'src/prompts.js',
   'src/basic.js', 'src/read.js', 'src/files.js', 'src/requests.js', 'src/eval.js',
-  'host/toolbar.html', 'host/toolbar.css', 'host/toolbar.js', 'host/toolbar-preload.cjs',
-  'host/main.cjs', 'host/native-ui.cjs', 'host/native-preload.cjs', 'host/download-quota.cjs', 'cordis.patch.yml',
 ])
 // 固定当前模块加载时的清单；同路径被市场换包后，旧客户端不能再启动新版 host。
 let loadedManifest
@@ -34,7 +33,7 @@ export function verifyInstallation() {
     if (readFileSync(manifestUrl, 'utf8') !== loadedManifest) throw new Error('package changed after this plugin instance loaded; reload required')
     const manifest = JSON.parse(loadedManifest)
     if (manifest.schema !== 1 || manifest.name !== 'dsh-browser-use-automation'
-      || typeof manifest.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(manifest.version)
+      || typeof manifest.version !== 'string' || !/^\d+\.\d+\.\d+(?:-rc\.(?:0|[1-9]\d*))?$/.test(manifest.version)
       || !manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
       throw new Error('invalid integrity manifest')
     }

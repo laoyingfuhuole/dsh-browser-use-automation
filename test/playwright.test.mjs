@@ -6,16 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { BrowserCore } from '../src/core.js'
-import { HostClient } from '../src/client.js'
 import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
 import { launchSystemBrowser } from '../src/playwright-browser.js'
 import { DownloadStore } from '../src/playwright-downloads.js'
 import { createPage, untilAborted } from '../src/playwright-page.js'
 
-test('backend selection and native browser defaults are explicit', () => {
-  assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof HostClient)
-  assert.ok(new BrowserCore({ backend: 'playwright' }).client instanceof PlaywrightClient)
-  assert.throws(() => new BrowserCore({ backend: 'unknown' }), /backend/)
+test('the only backend is Playwright and browser selection follows platform defaults', () => {
+  assert.ok(new BrowserCore().client instanceof PlaywrightClient)
+  assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof PlaywrightClient)
   for (const [platform, channels] of [['darwin', ['chrome']], ['win32', ['chrome', 'msedge']], ['linux', ['chrome']]]) {
     const settings = launchSettings({}, {}, platform)
     assert.deepEqual(settings.channels, channels)

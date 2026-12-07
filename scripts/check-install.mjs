@@ -127,7 +127,7 @@ try {
       for (const issue of result.issues) console.log(`- ${issue.kind}: ${issue.path ?? `${issue.installed} -> ${issue.source}`}`)
       if (result.sameDirectory) console.log('The installation resolves to this checkout, not an independent copy.')
       if (result.hardlinkedFiles) console.log(`${result.hardlinkedFiles} hard-linked files: atomic saves can break links; recheck after updates.`)
-      console.log('Read-only file check. Running DSH/Electron may still have old code loaded; reload after a verified update.')
+      console.log('Read-only file check. Running DSH sessions may still have old code loaded; reload after a verified update.')
     }
     process.exitCode = result.ok ? 0 : 1
   }

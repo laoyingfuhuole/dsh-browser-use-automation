@@ -10,7 +10,7 @@ function collect(directory) {
     return entry.isDirectory() ? collect(path) : entry.isFile() && /\.(?:js|cjs|mjs)$/.test(entry.name) ? [path] : []
   })
 }
-const files = ['index.js', ...['src', 'host', 'scripts', 'test'].flatMap(collect)].sort()
+const files = ['index.js', ...['src', 'scripts', 'test'].flatMap(collect)].sort()
 for (const file of files) {
   const result = spawnSync(process.execPath, ['--check', join(root, file)], { cwd: root, stdio: 'inherit' })
   if (result.error) throw result.error

@@ -1,1 +1,1 @@
-{"meta":{"title":"Browser core","description":"Manages the Playwright or Electron browser, conversation tabs and webpage requests. Required by every browser tool component."}}
+{"meta":{"title":"Browser core","description":"Manages the system browser through Playwright, conversation tabs and webpage requests. Required by every browser tool component."}}

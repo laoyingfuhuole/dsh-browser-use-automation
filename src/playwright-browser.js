@@ -33,9 +33,13 @@ export async function launchSystemBrowser(chromium, { root, channels, options },
       // crash or locked profile must surface even if a different browser exists.
       const firstLine = cause.message.split('\n', 1)[0].replace(/^browserType\.launchPersistentContext: /, '')
       const missing = `Chromium distribution '${channel}' is not found`
-      if (channels.length > 1 && (firstLine === missing || firstLine.startsWith(missing + ' at '))) {
+      if (!options.executablePath && (firstLine === missing || firstLine.startsWith(missing + ' at '))) {
         if (channel !== channels.at(-1)) continue
-        throw new Error('未找到 Google Chrome 或 Microsoft Edge。请安装其中一个，或用 BROWSER_USE_EXECUTABLE_PATH 指定浏览器的绝对路径。', { cause })
+        const browser = channels.length > 1 ? 'Google Chrome 或 Microsoft Edge' : channel === 'chrome' ? 'Google Chrome' : 'Microsoft Edge'
+        throw new Error('未找到 ' + browser + '。请安装浏览器，或用 BROWSER_USE_EXECUTABLE_PATH 指定可执行文件的绝对路径。', { cause })
+      }
+      if (options.executablePath) {
+        throw new Error('无法启动 BROWSER_USE_EXECUTABLE_PATH 指定的浏览器。请检查路径和执行权限。' + cause.message, { cause })
       }
       throw new Error('Could not start ' + (options.executablePath || channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
     }

@@ -1,39 +1,18 @@
 // Exercise the actual plugin entry, Cordis component registrations and DSH tool definitions.
 // The local registry and approval responder stand in for an interactive DSH conversation.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { createRequire, registerHooks } from 'node:module'
-import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
-import { pathToFileURL, fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-const require = createRequire(import.meta.url)
-try {
-  require.resolve('@deepseek-ai/dsh-tools')
-} catch {
-  // On a developer Mac the official SDK can also be loaded from the installed desktop app.
-  const app = '/Applications/DeepSeek Harness.app/Contents'
-  const binary = join(app, 'MacOS/DeepSeek Harness')
-  if (!existsSync(binary)) throw new Error('Install the DSH peer dependencies before running this smoke test.')
-  if (!process.versions.electron) {
-    const result = spawnSync(binary, [fileURLToPath(import.meta.url)], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'inherit',
-    })
-    if (result.error) throw result.error
-    process.exit(result.status ?? 1)
-  }
-  const sdk = createRequire(join(app, 'Resources/app.asar/dsh/package.json')).resolve('@deepseek-ai/dsh-tools')
-  registerHooks({ resolve(name, context, next) {
-    return name === '@deepseek-ai/dsh-tools' ? { url: pathToFileURL(sdk).href, shortCircuit: true } : next(name, context)
-  } })
-}
-
-const { apply } = await import('../index.js')
-const { mountComponent } = await import('../src/component.js')
-const { PlaywrightClient } = await import('../src/playwright-client.js')
+// CI passes the installed tarball directory. All plugin modules must resolve from that copy.
+const root = process.argv[2] ? pathToFileURL(resolve(process.argv[2]) + sep) : new URL('../', import.meta.url)
+const { apply } = await import(new URL('index.js', root))
+const { mountComponent } = await import(new URL('src/component.js', root))
+const { PlaywrightClient } = await import(new URL('src/playwright-client.js', root))
 const directory = mkdtempSync(join(tmpdir(), 'dsh-playwright-smoke-'))
 const partBytes = 512 * 1024
 Object.assign(process.env, {
@@ -323,7 +302,7 @@ async function checkSlowNavigation() {
 }
 
 try {
-  apply(ctx, { backend: 'playwright' })
+  apply(ctx)
   mountComponent(ctx, 'basic')
   const downloadDir = process.env.BROWSER_USE_DOWNLOAD_DIR
   writeFileSync(downloadDir, 'a regular file in place of the configured download directory')
@@ -338,6 +317,12 @@ try {
   const recovered = await poll(async () => (await call('downloads', {}, 'bad-directory')).downloads.find(d => d.state === 'completed'))
   rmSync(recovered.path)
   await call('close', {}, 'bad-directory')
+  const expectedChannel = process.env.BROWSER_USE_TEST_EXPECT_CHANNEL
+  if (expectedChannel) {
+    // Closing the last window flushes Local State only in the selected browser's profile.
+    const state = join(directory, 'playwright', expectedChannel, 'shared', 'Local State')
+    assert.ok(JSON.parse(readFileSync(state, 'utf8')).profile, 'expected a saved ' + expectedChannel + ' profile')
+  }
   assert.equal(registry.size, 24)
   assert.deepEqual((await call('tabs', { action: 'list' })).tabs, [])
   const start = performance.now()
@@ -534,5 +519,5 @@ try {
   await core?.dispose()
   server.closeAllConnections()
   await new Promise(resolve => server.close(resolve))
-  rmSync(directory, { recursive: true, force: true })
+  rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 }

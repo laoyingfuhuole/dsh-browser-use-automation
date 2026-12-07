@@ -3,12 +3,12 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import quota from '../host/download-quota.cjs'
+import { downloadFilename, downloadLimits, remainingDiskBudget } from './download-quota.js'
 
 export class DownloadStore {
   constructor(root, env) {
     this.root = root
-    this.limits = quota.downloadLimits(env)
+    this.limits = downloadLimits(env)
     this.active = new Map()
     this.history = new Map()
     this.staging = new Set()
@@ -20,7 +20,7 @@ export class DownloadStore {
   }
 
   available() {
-    return quota.remainingDiskBudget(this.outputDirectory(), this.limits.directoryBytes, [
+    return remainingDiskBudget(this.outputDirectory(), this.limits.directoryBytes, [
       ...this.active.values(), ...[...this.staging].map(directory => ({ directory, budget: 0 })),
     ])
   }
@@ -68,7 +68,7 @@ export class DownloadStore {
     session.on('Browser.downloadWillBegin', ({ guid, frameId, suggestedFilename }) => {
       if (!/^[a-f\d-]{36}$/i.test(guid)) { void cancel(guid); return }
       const id = ownerOfFrame(frameId)
-      const entry = { id: guid, filename: quota.downloadFilename(suggestedFilename), state: 'progressing', receivedBytes: 0, totalBytes: 0 }
+      const entry = { id: guid, filename: downloadFilename(suggestedFilename), state: 'progressing', receivedBytes: 0, totalBytes: 0 }
       const job = { id, entry, budget: 0 }
       jobs.set(guid, job)
       try {

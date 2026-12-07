@@ -1,5 +1,5 @@
 import { BrowserCore } from './src/core.js'
-import { corePrompt, playwrightPrompt } from './src/prompts.js'
+import { corePrompt } from './src/prompts.js'
 import { verifyInstallation } from './src/integrity.js'
 
 export const name = 'dsh-browser-use-automation'
@@ -14,7 +14,7 @@ export const provide = 'browserUse'
  * @param {{width?: number, height?: number, screenshotDir?: string}} [config] 窗口尺寸与截图目录。
  */
 export function apply(ctx, config = {}) {
-  // 市场 GUI 更新也走这个加载入口；整包不一致就拒绝注册，不让新客户端配旧 host。
+  // 市场 GUI 更新也走这个加载入口；整包不一致就拒绝注册，提示用户完整重装并重载。
   verifyInstallation()
   const core = new BrowserCore(config)
 
@@ -29,7 +29,7 @@ export function apply(ctx, config = {}) {
   const removePrompt = ctx.systemPrompt.section({
     name: 'tool:dsh-browser-use-automation',
     order: 150,
-    text: core.backend === 'playwright' ? playwrightPrompt : corePrompt,
+    text: corePrompt,
   })
   ctx.effect(() => removePrompt)
 }

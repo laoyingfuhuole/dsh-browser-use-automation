@@ -1,7 +1,7 @@
 {
   "name": "dsh-browser-use-automation",
-  "version": "0.9.0",
-  "description": "面向 DeepSeek Harness 的浏览器自动化插件，实验分支支持 Playwright 驱动系统 Chrome / Edge 和 Electron 后端。",
+  "version": "1.0.0-rc.1",
+  "description": "面向 DeepSeek Harness 的后台浏览器自动化插件，使用 Playwright 驱动系统 Chrome 或 Edge，支持多对话独立窗口和共享登录。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -17,20 +17,16 @@
     "./files/locale/*.json": "./src/locales/files/*.json",
     "./requests/locale/*.json": "./src/locales/requests/*.json",
     "./eval/locale/*.json": "./src/locales/eval/*.json",
-    "./host/main.cjs": "./host/main.cjs",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "src",
-    "host",
     "cordis.patch.yml",
     "README.md",
     "LICENSE",
     "scripts/check-install.mjs",
     "scripts/prepare-release.mjs",
-    "scripts/check-runtime.mjs",
-    "scripts/smoke-playwright.mjs",
     "integrity.json"
   ],
   "scripts": {
@@ -39,7 +35,6 @@
     "check:install": "node scripts/check-install.mjs",
     "prepare:release": "node scripts/prepare-release.mjs",
     "check:release": "node scripts/prepare-release.mjs --check",
-    "check:runtime": "node scripts/check-runtime.mjs",
     "smoke:playwright": "node scripts/smoke-playwright.mjs"
   },
   "dsh": {
@@ -52,7 +47,7 @@
     "deepseek-harness",
     "browser",
     "cdp",
-    "electron",
+    "playwright",
     "automation",
     "parallel",
     "background",
@@ -67,8 +62,6 @@
     "dsh": ">=0.1.1-rc.2 <0.3.0"
   },
   "dependencies": {
-    "@electron/get": "5.1.0",
-    "extract-zip": "2.0.1",
     "playwright-core": "1.65.0"
   },
   "peerDependencies": {
@@ -82,17 +75,5 @@
   "homepage": "https://github.com/laoyingfuhuole/dsh-browser-use-automation#readme",
   "bugs": {
     "url": "https://github.com/laoyingfuhuole/dsh-browser-use-automation/issues"
-  },
-  "browserRuntime": {
-    "range": "^44.10.0",
-    "version": "44.11.6",
-    "checksums": {
-      "electron-v44.11.6-darwin-arm64.zip": "f92c65506d697687d958ded5c1049272b664e032eb58e3b1f384cce3e3edbc1c",
-      "electron-v44.11.6-darwin-x64.zip": "d9458c5a75594fb2aac080b783cf7100290158b6ac9fbdb0e147cec3a591c81d",
-      "electron-v44.11.6-linux-arm64.zip": "8fdd6410c1cc6650caa007c179dfb7b895e12e63eb50493f4f5a62bc7d71be2b",
-      "electron-v44.11.6-linux-x64.zip": "0852ee34438a1f9590e1cd9641dcd7e81073f480eb540bb1f192838916e5fcde",
-      "electron-v44.11.6-win32-arm64.zip": "95008a9aeb34a5f6c6e633d44242575cfd0eb17c3bdfd5bdd3ae037755a8c116",
-      "electron-v44.11.6-win32-x64.zip": "bad2e25648b1365c48a22dab323db22bf5147891ddc0be1ff3ca08234d28d8f9"
-    }
   }
 }

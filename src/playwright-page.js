@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import shared from '../host/page-actions.cjs'
-import native from '../host/native-ui.cjs'
+import { createPageActions } from './page-actions.js'
+import { createPageRequests } from './page-requests.js'
 
 export function untilAborted(promise, signal) {
   return new Promise((resolve, reject) => {
@@ -53,11 +53,10 @@ export function createPage(page, conversation, client) {
   const assertOperation = () => { assertLive(); active?.signal.throwIfAborted() }
   const send = (method, params) => session.send(method, params)
   const whileLive = operation => { assertLive(); return operation() }
-  const ui = native.createNativeUI({
-    contents: { printToPDF: options => page.pdf(options) },
+  const ui = createPageRequests({
+    printToPDF: options => page.pdf(options),
     version: () => version, assertLive, assertOperation, whileLive,
     interrupt: detail => active?.interrupt.abort(new Error(detail)),
-    command: (method, params, guard) => { assertLive(); guard?.(); return send(method, params) },
     directory: client.downloads.root, remainingDiskBudget: () => client.downloads.available(),
     enabled: client.capabilities(),
   })
@@ -77,7 +76,7 @@ export function createPage(page, conversation, client) {
     }
     return send(method, params)
   }
-  actions = shared.createPageActions({
+  actions = createPageActions({
     id, versionOf: () => version, currentJob: () => active,
     assertLive, assertOperation, whileLive, send: sendAction, beforeKeyDown: assertInputTab,
     cdp: async (method, params = {}) => { assertOperation(); const value = await sendAction(method, params); assertOperation(); return value },

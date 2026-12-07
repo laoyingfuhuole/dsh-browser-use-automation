@@ -1,12 +1,10 @@
-'use strict'
-
-// Shared Chromium page semantics. The transport, lifecycle and navigation belong to each backend.
-const { randomBytes, createHmac } = require('node:crypto')
+// Page actions use the tab’s CDP session and operation queue.
+import { randomBytes, createHmac } from 'node:crypto'
 let nextElementRef = 0
 const EVAL_RESULT_MAX_CHARS = 1_000_000
 const READ_MAX_CHARS = 24_000
 
-function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown }) {
+export function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown }) {
   const refs = new Map()
   const elementRegistryKey = '__dsh_refs_' + randomBytes(16).toString('hex')
   const readCursorKey = randomBytes(32)
@@ -596,11 +594,9 @@ function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, a
   return { invalidate: () => refs.clear(), evaluateResult, insertText, snapshot, click, hover, type, scroll, pressKeyChord, screenshot, waitFor, pageState, readText }
 }
 
-function inputErrorMessage(error, progress) {
+export function inputErrorMessage(error, progress) {
   const message = error.message || String(error)
   if (!progress) return message
   const pending = progress.inFlight ? ', an in-flight chunk may still complete' : ''
   return message + `; input progress: ${progress.typed}/${progress.total} Unicode code points acknowledged${pending}; inspect the field before continuing, do not retry automatically`
 }
-
-module.exports = { createPageActions, inputErrorMessage }

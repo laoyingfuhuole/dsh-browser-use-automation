@@ -1,9 +1,7 @@
-'use strict'
+import { lstatSync, opendirSync } from 'node:fs'
+import { join, basename, win32 } from 'node:path'
 
-const { lstatSync, opendirSync } = require('node:fs')
-const { join, basename, win32 } = require('node:path')
-
-function downloadFilename(name) {
+export function downloadFilename(name) {
   const suggested = basename(win32.basename(name))
   const characters = Array.from(suggested.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').replace(/[. ]+$/g, ''))
   while (Buffer.byteLength(characters.join(''), 'utf8') > 180) characters.pop()
@@ -12,7 +10,7 @@ function downloadFilename(name) {
   return filename
 }
 
-function downloadLimits(env) {
+export function downloadLimits(env) {
   const mib = 1024 * 1024
   const positive = (name, fallback) => {
     const raw = env[name]
@@ -28,7 +26,7 @@ function downloadLimits(env) {
   }
 }
 
-function remainingDiskBudget(root, limit, reservations) {
+export function remainingDiskBudget(root, limit, reservations) {
   let remaining = limit
   const reserved = new Set()
   for (const { directory, budget } of reservations) {
@@ -59,5 +57,3 @@ function remainingDiskBudget(root, limit, reservations) {
   }
   return Math.max(0, remaining)
 }
-
-module.exports = { downloadFilename, downloadLimits, remainingDiskBudget }

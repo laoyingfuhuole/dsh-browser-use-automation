@@ -23,7 +23,7 @@ let observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNot
 }
 let smoke = Process()
 smoke.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-smoke.arguments = ["npm", "run", "smoke:playwright"]
+smoke.arguments = ["node", "--no-addons", "scripts/smoke-playwright.mjs"] + Array(CommandLine.arguments.dropFirst())
 var env = ProcessInfo.processInfo.environment
 env.removeValue(forKey: "BROWSER_USE_HEADLESS") // Verify the actual default.
 smoke.environment = env

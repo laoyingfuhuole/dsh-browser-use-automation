@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BrowserCore } from '../src/core.js'
-import { createClientHarness } from './helpers/client-harness.mjs'
-import { createHostHarness } from './helpers/host-harness.mjs'
+import { PlaywrightClient } from '../src/playwright-client.js'
+import { pageHarness } from './helpers/page-harness.mjs'
+import { createPageRequests } from '../src/page-requests.js'
 import { componentPrompts } from '../src/prompts.js'
 
 function assertOutput(schema, value) {
@@ -110,16 +110,11 @@ test('read forwards opaque cursors and renders continuation guidance', async t =
 })
 
 test('a model can continue from the rendered cursor and every real read result matches its schema', async t => {
-  const host = await createHostHarness(t)
+  const page = pageHarness()
   const h = await fixture(t)
   h.register()
-  h.client.call = async (op, payload) => {
-    const response = await host.run(op, payload.conversationId, payload)
-    assert.equal(response.ok, true, response.error)
-    return response.result
-  }
-  await host.run('state', 'trusted-chat')
-  const root = host.natives[0].first.page.element
+  h.client.call = (op, payload) => page.run(op, payload)
+  const root = page.element
   root.innerText = 'article😀tail'
   const tool = h.definitions.get('browser_use_read')
   const first = await tool.execute({ selector: 'article', maxChars: 7 }, h.exec)
@@ -143,16 +138,10 @@ test('a model can continue from the rendered cursor and every real read result m
 })
 
 test('scoped snapshot and fast type forward options and match actual host output schemas', async t => {
-  const host = await createHostHarness(t)
+  const page = pageHarness()
   const h = await fixture(t)
   h.register()
-  h.client.call = async (op, payload) => {
-    const response = await host.run(op, payload.conversationId, payload)
-    assert.equal(response.ok, true, response.error)
-    return response.result
-  }
-  await host.run('state', 'trusted-chat')
-  const page = host.natives[0].first.page
+  h.client.call = (op, payload) => page.run(op, payload)
   page.element.querySelectorAll = () => []
   page.element.type = 'password'
   page.element.value = 'fixture-private-value'
@@ -344,15 +333,12 @@ test('screenshots decode base64 into unique files and fullPage remains unimpleme
 })
 
 test('download query renders actual paths and terminal states and matches the host schema', async t => {
-  const host = await createHostHarness(t)
   const h = await fixture(t)
   h.register()
   const tool = h.definitions.get('browser_use_downloads')
-  h.client.call = async (op, payload) => {
-    assert.equal(op, 'downloads')
-    assert.equal(payload.conversationId, 'trusted-chat')
-    return (await host.run(op, payload.conversationId)).result
-  }
+  const client = new PlaywrightClient({}, { DSH_HOME: h.directory })
+  client.configureComponents(['files'])
+  h.client.call = (op, payload) => client.call(op, { ...payload, component: 'files' })
   const empty = await tool.execute({}, h.exec)
   assertOutput(tool.output.schema, empty)
   assert.match(tool.output.render({}, empty)[0].text, /No downloads recorded/)
@@ -457,47 +443,37 @@ test('unsupported browser requests reject acceptance before asking and can be di
   assert.equal(questions, 0)
 })
 
-test('approved file selection traverses host requests, DSH approval and one-shot upload with valid output schemas', async t => {
-  const host = await createHostHarness(t)
-  let asked = 0
-  const h = await fixture(t, { ask: async request => {
-    asked++
-    await host.run('tabs', 'trusted-chat', { action: 'new' })
-    assert.match(request.questions[0].detail, /https:\/\/example.test\//)
-    return { answers: [{ id: request.questions[0].id, selected: ['仅本次允许'] }] }
+test('approved file selection uses the original input once and records the result', async t => {
+  let approvals = 0
+  const h = await fixture(t, { ask: async ({ questions: [question] }) => {
+    approvals++
+    assert.match(question.detail, /example.test/)
+    return { answers: [{ id: question.id, selected: [question.intent.approve] }] }
   } })
   h.register()
-  h.client.call = async (op, payload) => {
-    const response = await host.run(op, payload.conversationId, payload)
-    if (!response.ok) throw new Error(response.error)
-    return response.result
-  }
-  await host.run('state', 'trusted-chat')
-  const win = host.natives[0]
-  win.first.page.location.href = 'https://example.test/'
-  win.first.webContents.debugger.emit('message', {}, 'Page.fileChooserOpened', { frameId: 'fixture-frame', backendNodeId: 10, mode: 'selectSingle' })
-  await host.flush()
+  const ui = createPageRequests({ version: () => 1, interrupt() {}, assertLive() {}, enabled: { requests: true, files: true } })
+  const selections = []
+  let disposed = 0
+  ui.registerFileInput({ url: 'https://example.test/', message: 'Choose a file', multiple: false }, {
+    check() {}, select(paths) { selections.push(paths) }, dispose() { disposed++ },
+  })
+  h.client.call = (op, payload) => op === 'requests' ? ui.status() : ui.upload(payload.requestId, payload.paths, () => {})
   const inspect = h.definitions.get('browser_use_requests')
+  const upload = h.definitions.get('browser_use_upload')
   const status = await inspect.execute({}, h.exec)
   assertOutput(inspect.output.schema, status)
-  assert.equal(status.requests[0].kind, 'upload')
-  host.filesystem.files.set('/fixture/upload.pdf', 20)
-  win.first.onCommand = method => method === 'DOM.describeNode'
-    ? Promise.resolve({ node: { nodeName: 'INPUT', attributes: ['type', 'file'] } })
-    : undefined
-  const upload = h.definitions.get('browser_use_upload')
-  const input = { requestId: status.requests[0].id, paths: ['/fixture/upload.pdf'] }
+  const path = join(h.directory, 'upload.pdf')
+  writeFileSync(path, 'fixture')
+  const input = { requestId: status.requests[0].id, paths: [path] }
   const result = await upload.execute(input, h.exec)
   assertOutput(upload.output.schema, result)
   assert.equal(result.files, 1)
-  assert.equal(win.first.commands.filter(c => c.method === 'DOM.setFileInputFiles').length, 1)
-  assert.equal(win.views.at(-1).commands.some(c => c.method === 'DOM.setFileInputFiles'), false)
-  assert.equal(asked, 1)
+  assert.equal(disposed, 1)
+  assert.equal(selections.length, 1)
+  assert.equal(readFileSync(selections[0][0], 'utf8'), 'fixture')
   await assert.rejects(upload.execute(input, h.exec), /stale/)
-  assert.equal(asked, 1)
-  const after = await inspect.execute({}, h.exec)
-  assertOutput(inspect.output.schema, after)
-  assert.equal(after.audit.at(-1).outcome, 'upload-dispatched')
+  assert.equal(approvals, 1)
+  assert.equal(ui.status().audit.at(-1).outcome, 'upload-dispatched')
 })
 
 test('file upload approval shows exact paths and current request id remains bound across the human wait', async t => {
@@ -525,62 +501,4 @@ test('snapshot renderer preserves refs and clearly reports empty or truncated re
   const text = format({ url: 'https://example.test/', title: 'Page', elements: [{ ref: 151, kind: 'button', label: 'Submit', selector: '#submit' }], truncated: true })
   assert.match(text, /\[151\] button "Submit" \{#submit\}/)
   assert.match(text, /truncated at 150 elements/)
-})
-
-test('runtime approval belongs to the initiating conversation and works with webpage requests disabled', async t => {
-  let reply
-  let cachedFiles = []
-  const h = await fixture(t, { ask: async ({ questions: [question], agent, signal }) => {
-    assert.equal(agent, h.exec.agent)
-    assert.equal(signal, h.exec.signal)
-    assert.equal(question.intent.approve, '安装并继续')
-    assert.ok(question.detail.includes(cachedFiles.length ? '已找到本机缓存' : '未找到本机缓存'))
-    assert.match(question.detail, /https:\/\/example.test\/electron.zip/)
-    assert.match(question.detail, /runtime-dir/)
-    return { answers: [{ id: question.id, ...reply }] }
-  } })
-  h.register({ approvalSignal: () => undefined })
-  h.client.call = (_op, _payload, signal, approve) => approve({ version: '44.11.6', url: 'https://example.test/electron.zip', root: 'runtime-dir', cachedFiles }, 'missing', signal)
-  const run = () => h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec)
-  reply = { selected: ['安装并继续'] }
-  assert.equal(await run(), true)
-  cachedFiles = ['cached.zip']
-  for (reply of [{ selected: ['拒绝'] }, { selected: [], custom: '安装并继续' }, { selected: ['安装并继续'], custom: 'yes' }]) assert.equal(await run(), false)
-})
-
-test('missing question service cannot authorize a runtime install', async t => {
-  const h = await fixture(t)
-  h.register()
-  h.client.call = (_op, _payload, signal, approve) => approve({ cachedFiles: [] }, 'missing', signal)
-  await assert.rejects(h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec), /userQuestions service is unavailable/)
-})
-
-test('registered tabs tool completes its original action through the component lease after one DSH approval', async t => {
-  let questionsAsked = 0
-  const h = await fixture(t, { ask: async ({ questions: [question], agent }) => {
-    assert.equal(agent.id, 'trusted-chat')
-    questionsAsked++
-    return { answers: [{ id: question.id, selected: [question.intent.approve] }] }
-  } })
-  const host = await createClientHarness(t)
-  delete host.env.ELECTRON_PATH
-  const core = new BrowserCore({}, host.client)
-  const lease = core.mount('basic')
-  t.after(() => core.dispose())
-  Object.assign(h.client, lease)
-  h.register({ names: ['browser_use_tabs'], signal: lease.signal, approvalSignal: () => undefined })
-  const pending = h.definitions.get('browser_use_tabs').execute({ action: 'new' }, h.exec)
-  await host.flush()
-  const socket = await host.connect()
-  function answer(id, result) { socket.emit('data', JSON.stringify({ id, ok: true, result }) + '\n') }
-  answer(0, { electronVersion: '44.11.6' })
-  await host.flush()
-  answer(socket.writes.at(-1).id, {})
-  await host.flush()
-  assert.deepEqual(socket.writes.map(frame => frame.op), ['hello', 'components', 'tabs'])
-  const command = socket.writes.at(-1)
-  assert.deepEqual([command.component, command.conversationId, command.action], ['basic', 'trusted-chat', 'new'])
-  answer(command.id, { activeTabId: 'first' })
-  assert.equal((await pending).activeTabId, 'first')
-  assert.equal(questionsAsked, 1)
 })
