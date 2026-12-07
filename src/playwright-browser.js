@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { verifyInstallation } from './integrity.js'
 
 function installPageUI(trackNativeTabs) {
@@ -21,10 +22,30 @@ function installPageUI(trackNativeTabs) {
   }
 }
 
+export async function launchSystemBrowser(chromium, { root, channels, options }, profileKey) {
+  for (const channel of channels) {
+    const profile = profileKey ? join(root, channel, profileKey) : ''
+    if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
+    try {
+      return await chromium.launchPersistentContext(profile, options.executablePath ? options : { ...options, channel })
+    } catch (cause) {
+      // Only Playwright's channel lookup failure permits a fallback. A launch
+      // crash or locked profile must surface even if a different browser exists.
+      const firstLine = cause.message.split('\n', 1)[0].replace(/^browserType\.launchPersistentContext: /, '')
+      const missing = `Chromium distribution '${channel}' is not found`
+      if (channels.length > 1 && (firstLine === missing || firstLine.startsWith(missing + ' at '))) {
+        if (channel !== channels.at(-1)) continue
+        throw new Error('未找到 Google Chrome 或 Microsoft Edge。请安装其中一个，或用 BROWSER_USE_EXECUTABLE_PATH 指定浏览器的绝对路径。', { cause })
+      }
+      throw new Error('Could not start ' + (options.executablePath || channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
+    }
+  }
+}
+
 // A shared persistent context has a single download destination and emits events
 // for every window. Route those events by Chromium identity before exposing them.
 export class BrowserHost {
-  constructor(client, profile, previousClose) {
+  constructor(client, profileKey, previousClose) {
     this.client = client
     this.members = new Set()
     this.windows = new Map()
@@ -33,20 +54,15 @@ export class BrowserHost {
     this.routing = new Set()
     this.frames = new Map()
     this.creating = Promise.resolve()
-    this.ready = Promise.resolve(previousClose).then(() => this.start(profile))
+    this.ready = Promise.resolve(previousClose).then(() => this.start(profileKey))
   }
 
-  async start(profile) {
+  async start(profileKey) {
     verifyInstallation()
     const { options } = this.client.settings
     const { chromium } = await import('playwright-core')
-    if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
-    try {
-      this.context = await chromium.launchPersistentContext(profile, options)
-    } catch (cause) {
-      throw new Error('Could not start ' + (options.executablePath || options.channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
-    }
-    const context = this.context
+    const context = await launchSystemBrowser(chromium, this.client.settings, profileKey)
+    this.context = context
     context.once('close', () => {
       this.closed = true
       this.downloads?.dispose()

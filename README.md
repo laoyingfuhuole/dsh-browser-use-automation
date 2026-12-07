@@ -2,18 +2,20 @@
 
 ## Playwright 实验分支
 
-在 `experiment/playwright` 上，DSH 的 24 个浏览器工具默认通过 Playwright 启动本机浏览器。macOS 使用 Google Chrome，Windows 预设为 Microsoft Edge。默认在无界面模式工作；模型打开页面、切换标签和处理网页请求时不显示 Chrome 窗口。查询空会话的标签、下载和请求不会启动浏览器。安装 `playwright-core` 只提供控制库，浏览器使用本机安装的版本。
+在 `experiment/playwright` 上，DSH 的 24 个浏览器工具默认通过 Playwright 启动本机浏览器。macOS 默认使用 Google Chrome。Windows 也优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。如果已找到 Chrome 但启动失败，工具会报告启动错误。默认在无界面模式工作，模型打开页面、切换标签和处理网页请求时不显示浏览器窗口。查询空会话的标签、下载和请求不会启动浏览器。安装 `playwright-core` 只提供控制库，浏览器使用本机安装的版本。
 
 | 配置 | 实验分支的行为 |
 | --- | --- |
 | 默认（`BROWSER_USE_SESSION_MODE=shared`） | 对话共用插件专用的持久登录资料。每个对话首次操作时分配独立的浏览器窗口，窗口内可开多个标签。关闭或重置只清理本对话的页面。退出网站账号会影响使用同一资料的对话。 |
 | `BROWSER_USE_HEADLESS=0` | 主动开启可见模式。也可在核心插件行配置 `headless: false`。普通 Chrome 窗口提供地址栏、标签栏和手动登录；启动和切换到另一个标签时可能切到前台。 |
-| `BROWSER_USE_CHANNEL=chrome/msedge` | 选择已安装的浏览器。非标准安装可设 `BROWSER_USE_EXECUTABLE_PATH` 为可执行文件的绝对路径。 |
+| `BROWSER_USE_CHANNEL=chrome/msedge` | 固定使用指定的浏览器。非标准安装可设 `BROWSER_USE_EXECUTABLE_PATH` 为可执行文件的绝对路径。Windows 上单独指定路径时，沿用旧版的 `msedge` 资料目录。 |
 | `BROWSER_USE_SESSION_MODE=conversation` | 每个对话各自保存登录。先前实验版本的资料仍可用此模式访问。 |
 | `BROWSER_USE_SESSION_MODE=isolated` | 每个对话使用临时资料，关闭或重置后清除。 |
 | `BROWSER_USE_BACKEND=electron` | 使用 v0.9.0 的离屏窗口、Dock 菜单和跨对话共享登录。也可在核心插件行配置 `backend: electron`。 |
 
 环境变量在启动 DSH 时传入。修改核心配置后重新加载插件。共享资料保存在 `$DSH_HOME/browser-use/playwright/<channel>/shared`，原有的按对话资料仍保存在同级的会话哈希目录。`BROWSER_USE_USER_DATA_DIR` 可指定浏览器资料根目录。首次切换共享模式需登录一次，之后新对话可复用网站保存的登录。
+
+Chrome 和 Edge 各自保存登录状态。Windows 上此前使用 Edge 登录、升级后希望继续复用该登录的用户，可以设置 `BROWSER_USE_CHANNEL=msedge`。
 
 同一对话的原生标签和网页弹出的新标签都会进入该对话的 `browser_use_tabs`。在支持原生标签状态的 Chrome 上，工具可跟随同一窗口的手工切换。旧内核或同一对话人工拆出多个窗口时，请显式传 `tabId`。Chrome 默认拒绝摄像头、定位等浏览器权限。表单弹窗和上传由发起请求的 DSH 对话审批。
 

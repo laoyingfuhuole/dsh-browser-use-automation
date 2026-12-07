@@ -13,9 +13,11 @@ function absolute(name, value) {
 }
 
 export function launchSettings(config = {}, env = process.env, platform = process.platform) {
-  const channel = config.channel ?? env.BROWSER_USE_CHANNEL ?? (platform === 'win32' ? 'msedge' : 'chrome')
-  if (!['chrome', 'msedge'].includes(channel)) throw new Error('browser channel must be chrome or msedge')
+  const requestedChannel = config.channel ?? env.BROWSER_USE_CHANNEL
   const executablePath = env.BROWSER_USE_EXECUTABLE_PATH
+  // A Windows executable override without a channel historically used the msedge profile.
+  const channel = requestedChannel ?? (platform === 'win32' && executablePath ? 'msedge' : 'chrome')
+  if (!['chrome', 'msedge'].includes(channel)) throw new Error('browser channel must be chrome or msedge')
   if (executablePath !== undefined) absolute('BROWSER_USE_EXECUTABLE_PATH', executablePath)
   const headless = config.headless ?? ({ '1': true, '0': false }[env.BROWSER_USE_HEADLESS ?? '1'])
   if (typeof headless !== 'boolean') throw new Error('headless must be boolean or BROWSER_USE_HEADLESS must be 0 or 1')
@@ -24,11 +26,13 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   const mode = env.BROWSER_USE_SESSION_MODE ?? 'shared'
   if (!['shared', 'conversation', 'isolated'].includes(mode)) throw new Error('Playwright session mode must be shared, conversation or isolated.')
   return {
-    root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright', channel),
+    root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright'),
+    channels: platform === 'win32' && requestedChannel === undefined && executablePath === undefined
+      ? ['chrome', 'msedge'] : [channel],
     downloadDir: env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads'),
     mode,
     options: {
-      ...(executablePath ? { executablePath } : { channel }), headless, chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : {}), headless, chromiumSandbox: true,
       viewport: headless ? { width, height } : null,
       args: ['--window-size=' + width + ',' + height],
       acceptDownloads: false, permissions: [], timeout: 25_000,
@@ -277,13 +281,12 @@ export class PlaywrightClient {
   }
 
   acquire(conversation) {
-    const { mode, root } = this.settings
+    const { mode } = this.settings
     const key = mode === 'shared' ? 'shared' : createHash('sha256').update(conversation.id).digest('hex')
     let host = this.hosts.get(key)
     if (!host || host.closing || host.closed) {
-      const profile = mode === 'isolated' ? '' : join(root, key)
       const previous = host?.closing
-      host = new BrowserHost(this, profile, previous)
+      host = new BrowserHost(this, mode === 'isolated' ? '' : key, previous)
       this.hosts.set(key, host)
       host.onClosed = () => { if (this.hosts.get(key) === host) this.hosts.delete(key) }
     }

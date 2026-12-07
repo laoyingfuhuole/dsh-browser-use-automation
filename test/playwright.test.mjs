@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { BrowserCore } from '../src/core.js'
 import { HostClient } from '../src/client.js'
 import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
+import { launchSystemBrowser } from '../src/playwright-browser.js'
 import { DownloadStore } from '../src/playwright-downloads.js'
 import { createPage, untilAborted } from '../src/playwright-page.js'
 
@@ -15,9 +16,9 @@ test('backend selection and native browser defaults are explicit', () => {
   assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof HostClient)
   assert.ok(new BrowserCore({ backend: 'playwright' }).client instanceof PlaywrightClient)
   assert.throws(() => new BrowserCore({ backend: 'unknown' }), /backend/)
-  for (const [platform, channel] of [['darwin', 'chrome'], ['win32', 'msedge']]) {
+  for (const [platform, channels] of [['darwin', ['chrome']], ['win32', ['chrome', 'msedge']], ['linux', ['chrome']]]) {
     const settings = launchSettings({}, {}, platform)
-    assert.equal(settings.options.channel, channel)
+    assert.deepEqual(settings.channels, channels)
     assert.equal(settings.options.headless, true)
     assert.equal(settings.options.chromiumSandbox, true)
     assert.equal(settings.mode, 'shared')
@@ -27,7 +28,7 @@ test('backend selection and native browser defaults are explicit', () => {
 test('profiles stay beneath a backend-specific directory and invalid settings fail before launch', () => {
   const env = { BROWSER_USE_USER_DATA_DIR: tmpdir(), BROWSER_USE_SESSION_MODE: 'isolated', BROWSER_USE_HEADLESS: '1' }
   const settings = launchSettings({}, env, 'darwin')
-  assert.equal(settings.root, join(tmpdir(), 'playwright', 'chrome'))
+  assert.equal(settings.root, join(tmpdir(), 'playwright'))
   assert.deepEqual(settings.options.viewport, { width: 1400, height: 900 })
   assert.equal(settings.mode, 'isolated')
   assert.equal(launchSettings({}, { BROWSER_USE_HEADLESS: '0' }).options.headless, false)
@@ -36,6 +37,68 @@ test('profiles stay beneath a backend-specific directory and invalid settings fa
   assert.throws(() => launchSettings({}, { BROWSER_USE_USER_DATA_DIR: 'relative' }), /absolute/)
   assert.equal(launchSettings({}, { BROWSER_USE_SESSION_MODE: 'conversation' }).mode, 'conversation')
   assert.throws(() => launchSettings({}, { BROWSER_USE_SESSION_MODE: 'unknown' }), /session mode/)
+})
+
+function windowsLauncher(t, failures = {}, env = {}, config = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-channel-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const settings = launchSettings(config, { BROWSER_USE_USER_DATA_DIR: root, ...env }, 'win32')
+  const calls = []
+  const chromium = { async launchPersistentContext(profile, { channel, executablePath }) {
+    calls.push({ profile, channel, executablePath })
+    const browser = executablePath ?? channel
+    if (failures[browser]) throw failures[browser]
+    return browser
+  } }
+  return { root: settings.root, calls, launch: key => launchSystemBrowser(chromium, settings, key) }
+}
+
+const missingChrome = new Error("browserType.launchPersistentContext: Chromium distribution 'chrome' is not found at C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\nRun \"npx playwright install chrome\"")
+const missingEdge = new Error("browserType.launchPersistentContext: Chromium distribution 'msedge' is not found")
+
+test('Windows uses installed Chrome first and opens its existing shared profile', async t => {
+  const { launch, calls, root } = windowsLauncher(t)
+  assert.equal(await launch('shared'), 'chrome')
+  assert.deepEqual(calls, [{ profile: join(root, 'chrome', 'shared'), channel: 'chrome', executablePath: undefined }])
+})
+
+test('Windows falls back to the Edge profile only when Chrome is missing', async t => {
+  const { launch, calls, root } = windowsLauncher(t, { chrome: missingChrome })
+  assert.equal(await launch('shared'), 'msedge')
+  assert.deepEqual(calls.map(({ profile }) => profile), [join(root, 'chrome', 'shared'), join(root, 'msedge', 'shared')])
+  assert.equal(await launch(''), 'msedge')
+  assert.deepEqual(calls.slice(2).map(({ profile }) => profile), ['', ''])
+})
+
+test('Windows reports both missing browsers and preserves other launch errors', async t => {
+  const both = windowsLauncher(t, { chrome: missingChrome, msedge: missingEdge })
+  await assert.rejects(both.launch(''), /Google Chrome.*Microsoft Edge.*BROWSER_USE_EXECUTABLE_PATH/)
+  assert.deepEqual(both.calls.map(call => call.channel), ['chrome', 'msedge'])
+
+  const locked = new Error("browserType.launchPersistentContext: profile is in use\nChromium distribution 'chrome' is not found")
+  const chrome = windowsLauncher(t, { chrome: locked })
+  await assert.rejects(chrome.launch(''), error => error.cause === locked)
+  assert.deepEqual(chrome.calls.map(call => call.channel), ['chrome'])
+
+  const edge = windowsLauncher(t, { chrome: missingChrome, msedge: locked })
+  await assert.rejects(edge.launch(''), error => error.cause === locked && /Could not start msedge/.test(error.message))
+})
+
+test('Windows honors explicit browser choices and keeps the existing executable override profile', async t => {
+  const pinned = windowsLauncher(t, { chrome: missingChrome }, { BROWSER_USE_CHANNEL: 'chrome' })
+  await assert.rejects(pinned.launch(''), error => error.cause === missingChrome)
+  assert.deepEqual(pinned.calls.map(call => call.channel), ['chrome'])
+
+  const edge = windowsLauncher(t, {}, { BROWSER_USE_CHANNEL: 'chrome' }, { channel: 'msedge' })
+  assert.equal(await edge.launch('shared'), 'msedge')
+  assert.deepEqual(edge.calls.map(call => call.profile), [join(edge.root, 'msedge', 'shared')])
+
+  const executablePath = join(tmpdir(), 'custom-browser.exe')
+  for (const [env, namespace] of [[{}, 'msedge'], [{ BROWSER_USE_CHANNEL: 'chrome' }, 'chrome']]) {
+    const custom = windowsLauncher(t, {}, { ...env, BROWSER_USE_EXECUTABLE_PATH: executablePath })
+    assert.equal(await custom.launch('shared'), executablePath)
+    assert.deepEqual(custom.calls, [{ profile: join(custom.root, namespace, 'shared'), executablePath, channel: undefined }])
+  }
 })
 
 test('cold queries and stale tab requests never open a browser or create a profile', async t => {
