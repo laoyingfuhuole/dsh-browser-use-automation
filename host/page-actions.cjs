@@ -596,4 +596,11 @@ function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, a
   return { invalidate: () => refs.clear(), evaluateResult, insertText, snapshot, click, hover, type, scroll, pressKeyChord, screenshot, waitFor, pageState, readText }
 }
 
-module.exports = { createPageActions }
+function inputErrorMessage(error, progress) {
+  const message = error.message || String(error)
+  if (!progress) return message
+  const pending = progress.inFlight ? ', an in-flight chunk may still complete' : ''
+  return message + `; input progress: ${progress.typed}/${progress.total} Unicode code points acknowledged${pending}; inspect the field before continuing, do not retry automatically`
+}
+
+module.exports = { createPageActions, inputErrorMessage }

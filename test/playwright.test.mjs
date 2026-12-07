@@ -81,7 +81,7 @@ function pendingNavigation() {
   const tab = createPage(page, { remove() {} }, {
     downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
   })
-  return { tab, page, started: started.promise, load }
+  return { tab, page, cdp, started: started.promise, load }
 }
 
 for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 10000]]) {
@@ -91,14 +91,16 @@ for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 
     const signal = new AbortController().signal
     const timeout = assert.rejects(tab.run(op, { url: 'https://example.test/' }, signal),
       new RegExp('navigation timed out after ' + timeoutMs + 'ms'))
-    assert.deepEqual(await started, { waitUntil: 'load', timeout: 0 })
+    const { signal: navigationSignal, ...options } = await started
+    assert.deepEqual(options, { waitUntil: 'load', timeout: 0 })
     t.mock.timers.tick(timeoutMs)
     await timeout
+    assert.equal(navigationSignal.aborted, false)
     const order = []
-    const first = tab.deferDuringNavigation(() => order.push(1), signal)
+    const first = tab.deferUntilIdle(() => order.push(1), signal)
     const cancelled = new AbortController()
-    const skipped = tab.deferDuringNavigation(() => order.push(2), cancelled.signal)
-    const last = tab.deferDuringNavigation(() => order.push(3), signal)
+    const skipped = tab.deferUntilIdle(() => order.push(2), cancelled.signal)
+    const last = tab.deferUntilIdle(() => order.push(3), signal)
     cancelled.abort(new Error('cancel queued work'))
     await assert.rejects(skipped, /cancel queued work/)
     assert.deepEqual(order, [])
@@ -106,7 +108,7 @@ for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 
     else load.resolve(null)
     await Promise.all([first, last])
     assert.deepEqual(order, [1, 3])
-    assert.equal(tab.deferDuringNavigation(() => assert.fail('no pending navigation'), signal), undefined)
+    assert.equal(tab.deferUntilIdle(() => assert.fail('no pending navigation'), signal), undefined)
   })
 }
 
@@ -122,9 +124,9 @@ test('a queued reload can itself time out without releasing later page operation
   const reloading = Promise.withResolvers()
   const secondLoad = Promise.withResolvers()
   page.reload = () => { reloading.resolve(); return secondLoad.promise }
-  const reloadTimeout = assert.rejects(tab.deferDuringNavigation(() => tab.run('reload', {}, signal), signal), /timed out/)
+  const reloadTimeout = assert.rejects(tab.deferUntilIdle(() => tab.run('reload', {}, signal), signal), /timed out/)
   let inspected = false
-  const state = tab.deferDuringNavigation(() => { inspected = true }, signal)
+  const state = tab.deferUntilIdle(() => { inspected = true }, signal)
   load.resolve(null)
   await reloading.promise
   t.mock.timers.tick(10000)
@@ -142,10 +144,34 @@ test('closing a tab with a cancelled navigation rejects its waiting operations',
   await started
   caller.abort(new Error('user cancelled'))
   await assert.rejects(opened, /user cancelled/)
-  const waiting = tab.deferDuringNavigation(() => assert.fail('closed page ran a queued command'), new AbortController().signal)
+  const waiting = tab.deferUntilIdle(() => assert.fail('closed page ran a queued command'), new AbortController().signal)
   page.emit('close')
   await assert.rejects(waiting, /tab closed/)
   load.reject(new Error('target closed'))
+})
+
+test('a cancelled evaluation defers its next operation until the original script settles', async () => {
+  const { tab, cdp } = pendingNavigation()
+  await tab.ready
+  const started = Promise.withResolvers()
+  const script = Promise.withResolvers()
+  cdp.send = method => {
+    assert.equal(method, 'Runtime.evaluate')
+    started.resolve()
+    return script.promise
+  }
+  const caller = new AbortController()
+  const reading = tab.run('eval', { expression: 'document.title' }, caller.signal)
+  await started.promise
+  caller.abort(new Error('cancel reading'))
+  await assert.rejects(reading, /cancel reading/)
+  let dispatched = false
+  const next = tab.deferUntilIdle(() => { dispatched = true }, new AbortController().signal)
+  assert.ok(next instanceof Promise)
+  assert.equal(dispatched, false)
+  script.resolve({ result: { value: 'done' } })
+  await next
+  assert.equal(dispatched, true)
 })
 
 test('switching tabs between chord keys releases only the modifier that reached the original tab', async () => {

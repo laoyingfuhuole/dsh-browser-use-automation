@@ -79,3 +79,12 @@ for (const [name, mutate] of [
     assert.throws(() => h.module.verifyInstallation(), mismatch)
   })
 }
+
+test('release attestation requires the macOS Playwright smoke job', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  assert.match(workflow, /^  playwright-mac:/m)
+  const job = workflow.match(/^  attest-release:\n((?:    .*\n|\n)+)/m)?.[1]
+  assert.ok(job, 'expected the release attestation job')
+  const dependencies = job.match(/^    needs: \[(.+)\]$/m)?.[1].split(',').map(name => name.trim())
+  assert.ok(dependencies?.includes('playwright-mac'))
+})

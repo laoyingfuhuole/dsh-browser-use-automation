@@ -96,6 +96,114 @@ async function poll(check) {
   }
   throw new Error('fixture condition timed out')
 }
+async function checkBeforeUnload() {
+  const tool = (name, args = {}, signal) => call(name, args, 'leave-form', signal)
+  await tool('open', { url: origin + '/next' })
+  const { tabId, elements } = await tool('open', { url: origin })
+  const ref = elements.find(el => el.selector === '#message').ref
+  await tool('click', { ref })
+  await tool('type', { ref, text: 'unsaved' })
+  await tool('eval', { expression: "window.onbeforeunload = e => {e.preventDefault(); e.returnValue = true}; true" })
+  for (const [name, accept] of [['back', false], ['reload', false], ['open', false], ['back', true]]) {
+    await assert.rejects(tool(name, name === 'open' ? { url: origin + '/next' } : {}, AbortSignal.timeout(3000)), /beforeunload request is pending/)
+    const request = (await tool('requests')).requests.find(r => r.kind === 'beforeunload')
+    assert.equal(request.url, origin + '/')
+    const approvalCount = approvals.length
+    const result = await tool('respond', { tabId, requestId: request.id, accept })
+    assert.equal(result.accepted, accept)
+    assert.equal(approvals.length, approvalCount + Number(accept))
+    assert.equal((await tool('state', {}, AbortSignal.timeout(3000))).url, accept ? origin + '/next' : origin + '/')
+    if (!accept) assert.equal((await tool('eval', { expression: 'message.value' })).value, 'unsaved')
+    assert.ok((await tool('requests')).audit.some(r => r.id === request.id && r.outcome === (accept ? 'accepted' : 'dismissed')))
+  }
+  await tool('close')
+}
+
+async function checkTabLifecycle() {
+  const id = 'tab-lifecycle'
+  const tool = (name, args = {}, signal) => call(name, args, id, signal)
+  const tabs = []
+  for (const label of ['A', 'B', 'C', 'D']) {
+    const tabId = (await tool('tabs', { action: 'new' })).activeTabId
+    if (!tabs.length) {
+      await tool('eval', { expression: 'window.print()' }).catch(error => assert.match(error.message, /print request is pending/))
+      const print = await poll(async () => (await tool('requests')).requests.find(r => r.kind === 'print'))
+      assert.equal(print.tabId, tabId)
+      await tool('respond', { requestId: print.id, accept: false })
+    }
+    tabs.push(await tool('open', { tabId, url: origin + '/?tab=' + label }))
+  }
+  const [a, b, c, d] = tabs
+  const conversation = core.client.conversations.get(id)
+  await tool('tabs', { action: 'select', tabId: b.tabId })
+  const closed = await tool('tabs', { action: 'close', tabId: b.tabId })
+  const { targetInfos } = await conversation.browserSession.send('Target.getTargets', { filter: [{ type: 'tab' }] })
+  const [selected] = targetInfos.filter(info => info.embedderData?.tabActive)
+  assert.equal(closed.tabs.find(tab => tab.id === closed.activeTabId).url, selected.url)
+  assert.equal((await tool('state')).url, selected.url)
+
+  const page = conversation.target(a.tabId).page
+  const controller = new AbortController()
+  const cancelled = assert.rejects(tool('eval', {
+    tabId: a.tabId, expression: 'new Promise(resolve => { window.finishReading = resolve })',
+  }, controller.signal), /cancel reading/)
+  await page.waitForFunction(() => typeof window.finishReading === 'function')
+  controller.abort(new Error('cancel reading'))
+  await cancelled
+  let queried = false
+  const sameTab = tool('state', { tabId: a.tabId }).then(result => { queried = true; return result })
+  try {
+    assert.equal((await tool('state', { tabId: c.tabId }, AbortSignal.timeout(3000))).url, c.url)
+    await tool('tabs', { action: 'close', tabId: d.tabId }, AbortSignal.timeout(3000))
+    assert.equal(queried, false)
+  } finally { await page.evaluate(() => window.finishReading('done')) }
+  assert.equal((await sameTab).url, a.url)
+  await tool('close')
+}
+
+async function checkFrameInputs() {
+  const id = 'frame-inputs'
+  const tool = (name, args = {}) => call(name, args, id)
+  const { tabId, elements } = await tool('open', { url: origin })
+  const page = core.client.conversations.get(id).target(tabId).page
+  const ref = elements.find(el => el.selector === '#message').ref
+  await page.evaluate(() => message.addEventListener('input', () => message.blur(), { once: true }))
+  await assert.rejects(tool('type', { ref, text: '🍎'.repeat(600), mode: 'fast' }), /256\/600 Unicode code points acknowledged/)
+  assert.equal(await page.locator('#message').inputValue(), '🍎'.repeat(256))
+
+  await page.evaluate(() => {
+    document.body.append(document.createElement('iframe'))
+    const owner = document.createElement('section')
+    document.body.append(owner)
+    const editor = document.createElement('iframe')
+    editor.name = 'editor'
+    editor.srcdoc = '<input id="editor"><input id="file" type="file">'
+    owner.attachShadow({mode:'closed'}).append(editor)
+    window.removeEditor = () => owner.remove()
+  })
+  const frame = await poll(() => page.frame({ name: 'editor' }))
+  await frame.locator('#editor').focus()
+  assert.equal((await tool('insert_text', { text: '编辑' })).typed, 2)
+  assert.equal(await frame.locator('#editor').inputValue(), '编辑')
+
+  await assert.rejects(tool('click', { ref: elements.find(el => el.selector === '#upload').ref }), /pending/)
+  const pendingUpload = async () => poll(async () => (await tool('requests')).requests.find(r => r.kind === 'upload'))
+  const topUpload = await pendingUpload()
+  await page.locator('body > iframe').evaluate(el => el.remove())
+  assert.ok((await tool('requests')).requests.some(r => r.id === topUpload.id))
+  const file = join(directory, 'frame-upload.txt')
+  writeFileSync(file, 'fixture')
+  assert.equal((await tool('upload', { requestId: topUpload.id, paths: [file] })).files, 1)
+  assert.equal(await page.locator('#upload').evaluate(el => el.files[0].name), 'frame-upload.txt')
+
+  await frame.locator('#file').click()
+  const childUpload = await pendingUpload()
+  await page.evaluate(() => window.removeEditor())
+  await poll(async () => (await tool('requests')).audit.some(r => r.id === childUpload.id && r.outcome === 'invalidated'))
+  await assert.rejects(tool('upload', { requestId: childUpload.id, paths: [file] }), /stale/)
+  await tool('close')
+}
+
 async function checkSlowNavigation() {
   const tool = (name, args, signal) => call(name, args, 'slow-load', signal)
   const other = await tool('open', { url: origin + '/next' })
@@ -321,8 +429,12 @@ try {
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
+  await checkBeforeUnload()
+  await checkTabLifecycle()
+  await checkFrameInputs()
   await checkSlowNavigation()
   assert.equal(covered.size, 24)
+  console.log('PASS: beforeunload stay/leave, cancelled script across tabs, native selection after close, frame-scoped upload, closed-shadow editor, partial fast input, initial print')
   console.log('PASS: all 24 browser tools, A/B/A native tab selection, serialized page actions, navigation timeout ordering across tabs, interrupted input, background popup routing, dialogs, files and session isolation')
 } finally {
   for (const response of heldDownloads) response.end()

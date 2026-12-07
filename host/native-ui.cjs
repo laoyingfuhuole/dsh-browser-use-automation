@@ -27,6 +27,8 @@ function installNativeSession(session, controllers) {
   }
 }
 
+const blockingKinds = new Set(['alert', 'confirm', 'prompt', 'beforeunload', 'permission'])
+
 function createNativeUI({ contents, version, interrupt, assertLive, assertOperation, whileLive, command, directory, remainingDiskBudget, enabled }) {
   const pending = new Map()
   const audit = []
@@ -39,7 +41,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
     audit.push({ id: request.id, kind: request.kind, outcome })
     if (audit.length > 20) audit.shift()
   }
-  function add(kind, detail, finish) {
+  function add(kind, detail, finish, sourceFrame) {
     if (!capabilities.requests || (['print', 'upload'].includes(kind) && !capabilities.files)) {
       finish?.({ accepted: false })?.catch?.(() => {})
       const request = { id: randomBytes(16).toString('hex'), kind, ...detail }
@@ -52,7 +54,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
       throw new Error('too many pending browser requests; resolve or dismiss existing requests first')
     }
     const request = { id: randomBytes(16).toString('hex'), kind, ...detail }
-    pending.set(request.id, { request, version: version(), finish })
+    pending.set(request.id, { request, version: version(), finish, sourceFrame })
     interrupt(`Browser ${kind} request is pending (${request.id}). Do not retry the page action. Use browser_use_requests to inspect and ask the user in the main conversation.`)
     return request
   }
@@ -70,7 +72,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
     if (value !== undefined && (entry.request.kind !== 'prompt' || typeof value !== 'string' || value.length > 10000)) {
       throw new TypeError('value is only valid for a prompt and must be at most 10000 characters')
     }
-    if (accepted && !['alert', 'confirm', 'prompt', 'permission'].includes(entry.request.kind)) {
+    if (accepted && !blockingKinds.has(entry.request.kind)) {
       throw new Error('this request requires a dedicated upload or PDF tool, or is unsupported')
     }
     pending.delete(id)
@@ -99,7 +101,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
     },
     status() { return { requests: [...pending.values()].map(entry => entry.request), audit: [...audit] } },
     assertUnblocked() {
-      if ([...pending.values()].some(entry => ['alert', 'confirm', 'prompt', 'permission'].includes(entry.request.kind))) {
+      if ([...pending.values()].some(entry => blockingKinds.has(entry.request.kind))) {
         throw new Error('browser request is pending; use browser_use_requests and respond before another page operation')
       }
     },
@@ -107,7 +109,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
     add,
     closedDialog(id, accepted) {
       const entry = pending.get(id)
-      if (!entry || !['alert', 'confirm', 'prompt'].includes(entry.request.kind)) return
+      if (!entry || !['alert', 'confirm', 'prompt', 'beforeunload'].includes(entry.request.kind)) return
       pending.delete(id)
       remember(entry.request, accepted ? 'accepted-in-browser' : 'dismissed-in-browser')
     },
@@ -182,8 +184,8 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
         throw error
       }
     },
-    registerFileInput(detail, input) {
-      const request = add('upload', detail, () => input.dispose())
+    registerFileInput(detail, input, sourceFrame) {
+      const request = add('upload', detail, () => input.dispose(), sourceFrame)
       if (request) pending.get(request.id).input = input
     },
     async upload(id, paths, guard) {
@@ -232,7 +234,7 @@ function createNativeUI({ contents, version, interrupt, assertLive, assertOperat
     async pdf() {
       if (!capabilities.files) throw new Error('file component disabled')
       assertOperation()
-      if ([...pending.values()].some(entry => ['alert', 'confirm', 'prompt', 'permission'].includes(entry.request.kind))) {
+      if ([...pending.values()].some(entry => blockingKinds.has(entry.request.kind))) {
         throw new Error('resolve the pending browser request before PDF export')
       }
       const captured = version()

@@ -19,7 +19,7 @@ const { mkdirSync, mkdtempSync, statSync, rmSync } = require('node:fs')
 const { isAbsolute, join, resolve } = require('node:path')
 const { installNativeIPC, installNativeSession, createNativeUI } = require('./native-ui.cjs')
 const { downloadFilename, downloadLimits, remainingDiskBudget } = require('./download-quota.cjs')
-const { createPageActions } = require('./page-actions.cjs')
+const { createPageActions, inputErrorMessage } = require('./page-actions.cjs')
 const componentDefinitions = require('../src/components.json')
 let enabledComponents = new Set(process.env.BROWSER_USE_COMPONENTS === undefined
   ? Object.keys(componentDefinitions) : JSON.parse(process.env.BROWSER_USE_COMPONENTS))
@@ -199,11 +199,7 @@ function finishRequest(job, error, result) {
   requests.delete(job.message.id)
   job.record.jobs.delete(job)
   if (error) {
-    const progress = job.inputProgress
-    const detail = progress
-      ? `; input progress: ${progress.typed}/${progress.total} Unicode code points acknowledged${progress.inFlight ? ', an in-flight chunk may still complete' : ''}; inspect the field before continuing, do not retry automatically`
-      : ''
-    send({ id: job.message.id, ok: false, error: (error.message || String(error)) + detail })
+    send({ id: job.message.id, ok: false, error: inputErrorMessage(error, job.inputProgress) })
   }
   else send({ id: job.message.id, ok: true, result })
 }

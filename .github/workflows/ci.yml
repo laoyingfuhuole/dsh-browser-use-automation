@@ -125,7 +125,7 @@ jobs:
   attest-release:
     name: Attest tested release tarball
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'laoyingfuhuole/dsh-browser-use-automation'
-    needs: [test, package, packed-electron, windows-runtime]
+    needs: [test, package, packed-electron, windows-runtime, playwright-mac]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

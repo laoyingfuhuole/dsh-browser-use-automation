@@ -447,7 +447,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_respond',
-    description: 'Respond to a pending browser request by its id. accept=true for alert/confirm/prompt or a permission always asks the human through DSH main-conversation userQuestions before continuing; never assume approval or repeat a page action. accept=false dismisses. Optional value is the proposed prompt answer shown to the human. No approval service or skipped/cancelled/negative answer never grants permission. Use dedicated upload/pdf tools for those request types.',
+    description: 'Respond to a pending browser request by its id. accept=true for alert/confirm/prompt, beforeunload (leave the page), or a permission always asks the human through DSH main-conversation userQuestions before continuing; never assume approval or repeat a page action. accept=false dismisses. Optional value is the proposed prompt answer shown to the human. No approval service or skipped/cancelled/negative answer never grants permission. Use dedicated upload/pdf tools for those request types.',
     parameters: {
       requestId: { type: 'string', required: true }, accept: { type: 'boolean', required: true },
       value: { type: 'string', description: 'Proposed prompt response (at most 10000 characters), shown to the user before acceptance.' },
@@ -465,10 +465,10 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       if (args.value !== undefined && (request.kind !== 'prompt' || typeof args.value !== 'string' || args.value.length > 10000)) {
         throw new TypeError('value is only valid for a prompt and must be at most 10000 characters')
       }
-      if (args.accept && !['alert', 'confirm', 'prompt', 'permission'].includes(request.kind)) {
+      if (args.accept && !['alert', 'confirm', 'prompt', 'beforeunload', 'permission'].includes(request.kind)) {
         throw new Error('use the dedicated upload/pdf tool; File System Access requests are unsupported')
       }
-      const accepted = args.accept && await approve(exec, '是否允许网页继续此操作？',
+      const accepted = args.accept && await approve(exec, request.kind === 'beforeunload' ? '是否离开此页并放弃未保存的更改？' : '是否允许网页继续此操作？',
         `来源：${request.url}\n类型：${request.kind}\n网页消息：${request.message}${request.kind === 'prompt' ? `\n拟提交文本：${args.value ?? request.defaultValue ?? ''}` : ''}`)
       return call('respond', { ...request.tabId ? { tabId: request.tabId } : {}, requestId: request.id, accept: accepted, ...args.value !== undefined ? { value: args.value } : {} }, exec)
     },

@@ -15,15 +15,28 @@ export function untilAborted(promise, signal) {
 async function focusedFrame(page) {
   let frame = page.mainFrame()
   for (;;) {
-    const handle = await frame.evaluateHandle(() => {
-      let el = document.activeElement
-      while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
-      return el?.matches('frame,iframe') ? el : null
-    })
-    let child
-    try { child = await handle.asElement()?.contentFrame() } finally { await handle.dispose() }
-    if (!child) return frame
-    frame = child
+    let focusedChild
+    for (const child of frame.childFrames()) {
+      // Start at the browser's frame owner. Walking out through its roots also
+      // works when a closed shadow root hides the iframe from document queries.
+      let owner
+      try {
+        owner = await child.frameElement()
+        if (await owner.evaluate(element => {
+          for (;;) {
+            const root = element.getRootNode()
+            if (root.activeElement !== element) return false
+            if (root === document) return true
+            element = root.host
+          }
+        })) focusedChild = child
+      } catch (error) {
+        if (!child.isDetached()) throw error
+      } finally { await owner?.dispose() }
+      if (focusedChild) break
+    }
+    if (!focusedChild) return frame
+    frame = focusedChild
   }
 }
 
@@ -71,11 +84,21 @@ export function createPage(page, conversation, client) {
     delay: ms => sleep(ms, undefined, { signal: active.signal }),
     focusedFrame: () => focusedFrame(page), evaluateFrame: (frame, script) => frame.evaluate(script),
   })
+  function invalidateFrame(frame) {
+    ui.invalidate(entry => {
+      // Unscoped native dialogs retain their conservative invalidation rule.
+      if (!entry.sourceFrame || entry.sourceFrame.isDetached()) return true
+      for (let owner = entry.sourceFrame; owner; owner = owner.parentFrame()) {
+        if (owner === frame) return true
+      }
+      return false
+    })
+  }
   page.on('framenavigated', frame => {
-    if (frame === page.mainFrame()) { version++; actions.invalidate() }
-    ui.invalidate()
+    if (frame === page.mainFrame()) { version++; actions.invalidate(); ui.invalidate() }
+    else invalidateFrame(frame)
   })
-  page.on('framedetached', () => ui.invalidate())
+  page.on('framedetached', invalidateFrame)
   page.once('crash', () => { void page.close().catch(() => {}) })
   page.once('close', () => {
     lifetime.abort(new Error('browser tab closed'))
@@ -104,36 +127,59 @@ export function createPage(page, conversation, client) {
         },
         select: files => element.setInputFiles(files, { timeout: 10_000 }),
         dispose: () => element.dispose().catch(() => {}),
-      })
+      }, frame)
     } catch (error) { active?.interrupt.abort(error) }
   })
   const ready = (async () => {
     session = await page.context().newCDPSession(page)
+    let metadata
+    let browserDialog
     let pendingDialog
-    session.on('Page.javascriptDialogOpening', event => {
-      const finish = answer => send('Page.handleJavaScriptDialog', { accept: answer.accepted, promptText: answer.value })
-      if (!['alert', 'confirm', 'prompt'].includes(event.type)) {
-        void finish({ accepted: false }).catch(() => {})
-        return
-      }
+    let leavingNavigation
+    function registerDialog() {
+      if (!metadata || !browserDialog || metadata.type !== browserDialog.type()) return
+      const event = metadata
+      const dialog = browserDialog
+      metadata = undefined
+      browserDialog = undefined
       try {
         pendingDialog = ui.add(event.type, {
-          url: event.url.slice(0, 2048), message: event.message.slice(0, 2000),
+          url: event.url.slice(0, 2048),
+          message: event.type === 'beforeunload' ? '离开此页可能丢失未保存的更改。' : event.message.slice(0, 2000),
           ...(event.type === 'prompt' ? { defaultValue: (event.defaultPrompt || '').slice(0, 2000) } : {}),
-        }, finish)
-      } catch { void finish({ accepted: false }).catch(() => {}) }
+        }, answer => answer.accepted ? dialog.accept(answer.value) : dialog.dismiss())
+      } catch { void dialog.dismiss().catch(() => {}) }
+    }
+    // CDP provides the initiating URL. Playwright's Dialog also settles its
+    // navigation watcher when the user chooses to stay on the page.
+    session.on('Page.javascriptDialogOpening', event => {
+      metadata = event
+      leavingNavigation = event.type === 'beforeunload' ? active?.navigation : undefined
+      registerDialog()
     })
     session.on('Page.javascriptDialogClosed', event => {
       if (pendingDialog) ui.closedDialog(pendingDialog.id, event.result)
+      // A rejected history traversal may produce no load or navigation event.
+      // Chromium has confirmed that the document stayed in place.
+      if (!event.result) leavingNavigation?.abort(new Error('Navigation cancelled: stayed on the current page'))
+      metadata = undefined
+      browserDialog = undefined
       pendingDialog = undefined
+      leavingNavigation = undefined
     })
-    // A popup can request a dialog before its CDP session is ready. If Chromium
-    // never supplies a verifiable origin, dismiss it rather than leaving it blocked.
     page.on('dialog', dialog => {
-      const timer = setTimeout(() => {
-        if (!pendingDialog) void dialog.dismiss().catch(() => {})
-      }, 250)
-      timer.unref()
+      browserDialog = dialog
+      registerDialog()
+      if (browserDialog === dialog) {
+        // A popup may open a dialog before the CDP session sees its origin.
+        const navigation = dialog.type() === 'beforeunload' ? active?.navigation : undefined
+        const timer = setTimeout(() => {
+          if (browserDialog !== dialog) return
+          browserDialog = undefined
+          void dialog.dismiss().then(() => navigation?.abort(), () => {})
+        }, 250)
+        timer.unref()
+      }
     })
     await session.send('Page.enable')
     if (!client.settings.options.headless) {
@@ -158,11 +204,11 @@ export function createPage(page, conversation, client) {
         const timeoutMs = op === 'navigate' ? 15_000 : 10_000
         // Report the deadline to the caller, but keep the original Playwright
         // navigation alive in this tab's queue until it loads, fails or closes.
-        const options = { waitUntil: 'load', timeout: 0 }
+        job.navigation = new AbortController()
+        const options = { waitUntil: 'load', timeout: 0, signal: job.navigation.signal }
         const timer = setTimeout(() => job.interrupt.abort(new DOMException(
           `navigation timed out after ${timeoutMs}ms; this tab may still be loading`, 'TimeoutError',
         )), timeoutMs)
-        job.navigating = true
         let response
         try {
           if (op === 'navigate') {
@@ -177,7 +223,7 @@ export function createPage(page, conversation, client) {
           }
         } finally {
           clearTimeout(timer)
-          job.navigating = false
+          job.navigation = undefined
         }
         assertOperation()
         if (response?.status() >= 400) throw new Error('navigation failed: HTTP ' + response.status())
@@ -206,8 +252,8 @@ export function createPage(page, conversation, client) {
         active.interrupt.abort(new Error('Selected tab changed during input. Inspect the field before continuing.'))
       }
     },
-    deferDuringNavigation(resume, caller) {
-      if (!active?.navigating && !deferred) return
+    deferUntilIdle(resume, caller) {
+      if (!active && !deferred) return
       const signal = AbortSignal.any([caller, lifetime.signal])
       // Preserve arrival order, even if an earlier deferred operation starts
       // another navigation and reports its own timeout before the load finishes.
@@ -220,7 +266,7 @@ export function createPage(page, conversation, client) {
       deferred = tail
       return untilAborted(result, signal)
     },
-    run(op, args, caller) {
+    run(op, args, caller, job = {}) {
       // Check both on arrival and at dispatch. A blocked renderer may hold the
       // queue until approval; calls made during the dialog must not run afterward.
       ui.assertUnblocked()
@@ -230,7 +276,7 @@ export function createPage(page, conversation, client) {
         await ready
         signal.throwIfAborted()
         ui.assertUnblocked()
-        active = { op, interrupt, signal }
+        active = Object.assign(job, { op, interrupt, signal })
         try { return await dispatch(op, args) } finally { active = undefined }
       })
       queue = result.catch(() => {})

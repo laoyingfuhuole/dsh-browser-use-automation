@@ -6,6 +6,7 @@ import definitions from './components.json' with { type: 'json' }
 import { verifyInstallation } from './integrity.js'
 import { DownloadStore } from './playwright-downloads.js'
 import { createPage, untilAborted } from './playwright-page.js'
+import shared from '../host/page-actions.cjs'
 
 function absolute(name, value) {
   if (!isAbsolute(value)) throw new Error(name + ' must be an absolute path')
@@ -37,6 +38,9 @@ export function launchSettings(config = {}, env = process.env, platform = proces
 }
 
 function installPageUI(trackNativeTabs) {
+  const installed = Symbol.for('dsh-browser-use-automation.page-ui')
+  if (window[installed]) return
+  Object.defineProperty(window, installed, { value: true })
   if (trackNativeTabs && window === window.top) {
     const notify = event => { if (event.isTrusted) void window.__dshTabFocusChanged().catch(() => {}) }
     window.addEventListener('focus', notify)
@@ -90,7 +94,10 @@ class Conversation {
     this.tabs.delete(tab.id)
     this.backgroundPopups.delete(tab)
     for (const [target, pageId] of this.tabTargets) if (pageId === tab.pageTargetId) this.tabTargets.delete(target)
-    if (this.active === tab) this.setActive([...this.tabs.values()].at(-1))
+    if (this.active === tab) {
+      this.setActive([...this.tabs.values()].at(-1))
+      this.followSelectionAfterClose = true
+    }
     if (!this.active && !this.lifetime.signal.aborted) {
       // Chrome on macOS can stay alive after its last native window is closed.
       void this.client.close(this).catch(() => {})
@@ -122,7 +129,7 @@ class Conversation {
       context.on('page', page => this.adopt(page))
       await context.exposeBinding('__dshPageRequest', ({ page, frame }, kind) => {
         if (!['print', 'unsupported'].includes(kind)) return
-        this.pages.get(page)?.ui.add(kind, { url: frame.url().slice(0, 2048), message: kind === 'print' ? '网页请求打印，请使用 browser_use_pdf。' : '不支持文件系统选择器。' })
+        this.pages.get(page)?.ui.add(kind, { url: frame.url().slice(0, 2048), message: kind === 'print' ? '网页请求打印，请使用 browser_use_pdf。' : '不支持文件系统选择器。' }, undefined, frame)
       })
       if (!options.headless) {
         await context.exposeBinding('__dshTabFocusChanged', ({ page, frame }) => {
@@ -130,7 +137,15 @@ class Conversation {
         })
       }
       await context.addInitScript(installPageUI, !options.headless)
-      for (const page of context.pages()) this.adopt(page)
+      for (const page of context.pages()) {
+        this.adopt(page)
+        for (const frame of page.frames()) {
+          try { await frame.evaluate(installPageUI, !options.headless) } catch (error) {
+            // A replacement document already receives the registered init script.
+            if (!frame.isDetached() && !page.isClosed() && !/execution context was destroyed/i.test(error.message)) throw error
+          }
+        }
+      }
       if (!this.active) this.adopt(await context.newPage())
       const browserSession = await context.browser().newBrowserCDPSession()
       this.browserSession = browserSession
@@ -150,6 +165,7 @@ class Conversation {
   }
 
   setActive(tab) {
+    this.followSelectionAfterClose = false
     if (this.active === tab) return
     this.active?.interruptInput()
     this.active = tab
@@ -161,7 +177,7 @@ class Conversation {
   }
 
   async syncNativeSelection() {
-    if (this.tabs.size < 2) return this.target()
+    if (this.tabs.size < 2) { this.followSelectionAfterClose = false; return this.target() }
     const previous = this.active
     const guarded = [...this.backgroundPopups]
     const session = this.browserSession
@@ -201,7 +217,9 @@ class Conversation {
       if (tab.pageTargetId === pageId) {
         if (this.active !== previous) return
         for (const popup of guarded) if (popup !== tab) this.backgroundPopups.delete(popup)
-        if (!this.client.settings.options.headless && !this.backgroundPopups.has(tab)) this.setActive(tab)
+        if (this.followSelectionAfterClose || (!this.client.settings.options.headless && !this.backgroundPopups.has(tab))) {
+          this.setActive(tab)
+        }
         return tab
       }
     }
@@ -224,7 +242,7 @@ class Conversation {
     return untilAborted(task, signal)
   }
 
-  async runPage(op, args, signal) {
+  async runPage(op, args, signal, job) {
     // A queued action must not outlive a dialog it encountered. An implicit
     // target can still change if an earlier queued call selects another tab.
     const tabAtArrival = this.target(args.tabId)
@@ -240,11 +258,11 @@ class Conversation {
       tab.ui.assertUnblocked()
       const perform = async selected => {
         await this.activate(tab, selected, signal)
-        return tab.run(op, args, signal)
+        return tab.run(op, args, signal, job)
       }
       // A slow tab must not hold the conversation's selection lock. Reacquire
       // that lock and select the original target when its page queue is ready.
-      const deferred = tab.deferDuringNavigation(
+      const deferred = tab.deferUntilIdle(
         () => this.enqueue(signal, async () => perform(await this.syncNativeSelection())), signal,
       )
       if (deferred) return { deferred }
@@ -265,7 +283,11 @@ class Conversation {
         signal.throwIfAborted()
         await tab.page.close()
       }
-      if (action === 'list') await this.syncNativeSelection()
+      if (action === 'list' || action === 'close') {
+        const native = await this.syncNativeSelection()
+        // On older Chromium, explicitly select the fallback before reporting it.
+        if (this.followSelectionAfterClose) await this.activate(this.target(), native, signal)
+      }
       const tabs = await Promise.all([...this.tabs.values()].map(tab => tab.describe()))
       return { activeTabId: this.active?.id ?? '', tabs }
     })
@@ -363,7 +385,11 @@ export class PlaywrightClient {
       if (op === 'respond') return tab.ui.resolve(args.requestId, args.accept, args.value)
       return tab.ui.upload(args.requestId, args.paths, () => signal.throwIfAborted())
     }
-    return conversation.runPage(op, args, signal)
+    const job = {}
+    try { return await conversation.runPage(op, args, signal, job) } catch (error) {
+      if (!job.inputProgress) throw error
+      throw new Error(shared.inputErrorMessage(error, job.inputProgress), { cause: error })
+    }
   }
 
   dispose() {

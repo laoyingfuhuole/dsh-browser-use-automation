@@ -386,6 +386,25 @@ test('browser acceptance is gated by a main-conversation human answer and preser
   assert.equal(h.calls.at(-1).payload.value, 'answer')
 })
 
+test('beforeunload shows the unsaved-changes warning and uses the human decision', async t => {
+  for (const allow of [false, true]) {
+    const h = await fixture(t, { ask: async ({ questions: [q] }) => {
+      assert.match(q.question, /离开此页.*未保存/)
+      assert.match(q.detail, /https:\/\/example.test/)
+      return { answers: [{ id: q.id, selected: [allow ? q.intent.approve : q.intent.reject] }] }
+    } })
+    h.register()
+    h.client.call = async (op, payload) => {
+      if (op === 'requests') return { requests: [{ id: 'leave', tabId: 'form', kind: 'beforeunload', url: 'https://example.test', message: '' }], audit: [] }
+      assert.equal(op, 'respond')
+      assert.equal(payload.tabId, 'form')
+      return { id: payload.requestId, accepted: payload.accept }
+    }
+    const result = await h.definitions.get('browser_use_respond').execute({ requestId: 'leave', accept: true }, h.exec)
+    assert.equal(result.accepted, allow)
+  }
+})
+
 test('skipped/negative approval never accepts a browser request or uploads files', async t => {
   for (const selected of [[], ['拒绝']]) {
     const h = await fixture(t, { ask: async request => ({ answers: [{ id: request.questions[0].id, selected }] }) })
