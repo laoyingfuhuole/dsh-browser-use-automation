@@ -29,13 +29,13 @@ export class DownloadStore {
     return (this.history.get(id) || []).map(entry => ({ ...entry }))
   }
 
-  async attach(session, id, enabled) {
+  async attach(session, ownerOfFrame, enabled) {
     // Chromium accepts the destination before it exists. Touch disk only when a
     // download starts, so browsing works even if this volume is unavailable.
     const staging = isAbsolute(this.root) ? join(this.root, '.incoming-' + randomUUID()) : undefined
     const jobs = new Map()
     const cancel = guid => session.send('Browser.cancelDownload', { guid }).catch(() => {})
-    const trim = () => {
+    const trim = id => {
       const history = this.history.get(id)
       while (history?.length > 50) {
         const index = history.findIndex(item => item.state !== 'progressing')
@@ -63,18 +63,20 @@ export class DownloadStore {
           if (source && existsSync(source)) rmSync(source, { force: true })
         } catch (error) { job.entry.error += ': ' + error.message }
       }
-      trim()
+      trim(job.id)
     }
-    session.on('Browser.downloadWillBegin', ({ guid, suggestedFilename }) => {
+    session.on('Browser.downloadWillBegin', ({ guid, frameId, suggestedFilename }) => {
       if (!/^[a-f\d-]{36}$/i.test(guid)) { void cancel(guid); return }
+      const id = ownerOfFrame(frameId)
       const entry = { id: guid, filename: quota.downloadFilename(suggestedFilename), state: 'progressing', receivedBytes: 0, totalBytes: 0 }
-      const history = this.history.get(id) ?? []
-      this.history.set(id, history)
-      history.push(entry)
-      trim()
-      const job = { entry, budget: 0 }
+      const job = { id, entry, budget: 0 }
       jobs.set(guid, job)
       try {
+        if (!id) throw new Error('unknown download source')
+        const history = this.history.get(id) ?? []
+        this.history.set(id, history)
+        history.push(entry)
+        trim(id)
         if (!enabled()) throw new Error('file component disabled')
         if (this.active.size >= this.limits.concurrent) throw new Error('concurrent download limit reached')
         const root = this.outputDirectory()
@@ -116,9 +118,10 @@ export class DownloadStore {
     if (staging) this.staging.add(staging)
     const stagingDirs = this.staging
     return {
-      cancel() {
+      cancel(id, reason = 'file component disabled') {
         for (const [guid, job] of jobs) {
-          job.entry.error = 'file component disabled'
+          if (id !== undefined && job.id !== id) continue
+          job.entry.error = reason
           void cancel(guid)
         }
       },

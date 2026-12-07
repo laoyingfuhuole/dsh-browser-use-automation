@@ -33,11 +33,12 @@ try {
 
 const { apply } = await import('../index.js')
 const { mountComponent } = await import('../src/component.js')
+const { PlaywrightClient } = await import('../src/playwright-client.js')
 const directory = mkdtempSync(join(tmpdir(), 'dsh-playwright-smoke-'))
 const partBytes = 512 * 1024
 Object.assign(process.env, {
   DSH_HOME: directory, BROWSER_USE_USER_DATA_DIR: directory, BROWSER_USE_DOWNLOAD_DIR: join(directory, 'downloads'),
-  BROWSER_USE_SESSION_MODE: 'conversation',
+  BROWSER_USE_SESSION_MODE: 'shared',
   BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: String(2 * partBytes), BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES: String(2 * partBytes),
 })
 const fixture = `<!doctype html><meta charset="utf-8"><title>DSH Playwright 验证</title>
@@ -50,6 +51,12 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>DSH Playwright 验�
 let slowAsset
 const heldDownloads = new Set()
 const server = createServer((req, res) => {
+  if (req.url === '/login') res.setHeader('Set-Cookie', 'dsh_fixture=logged-in; HttpOnly; SameSite=Lax; Max-Age=3600; Path=/')
+  if (req.url === '/account') {
+    const signedIn = (req.headers.cookie ?? '').split('; ').includes('dsh_fixture=logged-in')
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    return res.end('<title>' + (signedIn ? 'Signed in' : 'Guest') + '</title><input id="draft">')
+  }
   if (req.url === '/slow-asset') { slowAsset = res; return }
   if (req.url === '/slow-form') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
@@ -117,6 +124,90 @@ async function checkBeforeUnload() {
     assert.ok((await tool('requests')).audit.some(r => r.id === request.id && r.outcome === (accept ? 'accepted' : 'dismissed')))
   }
   await tool('close')
+}
+
+async function checkSharedWindows() {
+  const a = (op, args = {}) => call(op, args, 'window-A')
+  const b = (op, args = {}) => call(op, args, 'window-B')
+  const [first, second] = await Promise.all([
+    a('open', { url: origin + '/login' }), b('open', { url: origin }),
+  ])
+  const left = core.client.conversations.get('window-A')
+  const right = core.client.conversations.get('window-B')
+  assert.equal(left.context, right.context)
+  async function nativeWindow(owner, tabId) {
+    const tab = owner.target(tabId)
+    await tab.ready
+    return (await owner.browserSession.send('Browser.getWindowForTarget', { targetId: tab.pageTargetId })).windowId
+  }
+  const windowA = await nativeWindow(left, first.tabId)
+  const windowB = await nativeWindow(right, second.tabId)
+  assert.notEqual(windowA, windowB)
+  const account = await b('open', { url: origin + '/account' })
+  assert.equal(account.title, 'Signed in')
+  const [newA, newB] = await Promise.all([a('tabs', { action: 'new' }), b('tabs', { action: 'new' })])
+  assert.equal(await nativeWindow(left, newA.activeTabId), windowA)
+  assert.equal(await nativeWindow(right, newB.activeTabId), windowB)
+  assert.deepEqual(new Set(newA.tabs.map(t => t.id)), new Set([first.tabId, newA.activeTabId]))
+  assert.deepEqual(new Set(newB.tabs.map(t => t.id)), new Set([second.tabId, newB.activeTabId]))
+  await Promise.all([
+    a('type', { tabId: first.tabId, ref: first.elements.find(el => el.selector === '#message').ref, text: 'draft A' }),
+    b('type', { tabId: second.tabId, ref: account.elements.find(el => el.selector === '#draft').ref, text: 'draft B' }),
+  ])
+  assert.equal((await a('tabs', { action: 'list' })).activeTabId, first.tabId)
+  assert.equal((await b('tabs', { action: 'list' })).activeTabId, second.tabId)
+  await assert.rejects(b('state', { tabId: first.tabId }), /unknown or closed/)
+  await left.target(first.tabId).page.evaluate(() => { window.open('/next', '_blank', 'noopener') })
+  await poll(async () => (await a('tabs', { action: 'list' })).tabs.length === 3)
+  assert.equal((await b('tabs', { action: 'list' })).tabs.length, 2)
+  const source = left.target(first.tabId).page
+  const frameURL = origin.replace('127.0.0.1', 'localhost')
+  await source.evaluate(url => {
+    const frame = document.createElement('iframe')
+    frame.src = url
+    document.body.append(frame)
+  }, frameURL)
+  const child = await poll(() => source.frames().find(frame => frame.url() === frameURL + '/'))
+  await child.evaluate(() => {
+    const frame = document.createElement('iframe')
+    frame.src = '/?nested'
+    document.body.append(frame)
+  })
+  const nested = await poll(() => child.childFrames().find(frame => frame.url().endsWith('/?nested')))
+  await nested.locator('#download').click()
+  const transfer = await poll(async () => (await a('downloads')).downloads.find(item => item.state === 'completed'))
+  assert.equal(readFileSync(transfer.path, 'utf8'), 'download fixture')
+  assert.deepEqual((await b('downloads')).downloads, [])
+  await assert.rejects(a('eval', { tabId: first.tabId, expression: "prompt('owned by A')" }), /pending/)
+  const request = (await a('requests')).requests.find(item => item.kind === 'prompt')
+  assert.equal((await b('requests')).requests.length, 0)
+  await assert.rejects(b('respond', { requestId: request.id, accept: false }), /stale/)
+  assert.equal((await b('eval', { expression: 'draft.value' })).value, 'draft B')
+  await a('respond', { requestId: request.id, accept: false })
+  await b('reset', { confirm: true })
+  assert.deepEqual((await b('tabs', { action: 'list' })).tabs, [])
+  assert.equal((await a('eval', { tabId: first.tabId, expression: 'message.value' })).value, 'draft A')
+  assert.equal((await b('open', { url: origin + '/account' })).title, 'Signed in')
+  await Promise.all([a('close'), b('close')])
+  assert.equal((await call('open', { url: origin + '/account' }, 'after-restart')).title, 'Signed in')
+  await call('close', {}, 'after-restart')
+  console.log('PASS: shared persistent HttpOnly login, distinct native windows, concurrent tabs and input, private popup/approval routing, reset and restart')
+}
+
+async function checkPrivateProfiles() {
+  for (const mode of ['conversation', 'isolated']) {
+    const client = new PlaywrightClient({}, { ...process.env, BROWSER_USE_SESSION_MODE: mode })
+    client.configureComponents(['basic'])
+    const open = (conversationId, path) => client.call('navigate', { conversationId, component: 'basic', url: origin + path })
+    try {
+      await open('legacy-A', '/login')
+      assert.equal((await open('legacy-B', '/account')).title, 'Guest')
+      assert.equal((await open('legacy-A', '/account')).title, 'Signed in')
+      await client.call('close', { conversationId: 'legacy-A', component: 'basic' })
+      assert.equal((await open('legacy-A', '/account')).title, mode === 'isolated' ? 'Guest' : 'Signed in')
+    } finally { await client.dispose() }
+  }
+  console.log('PASS: per-conversation persistent and isolated temporary profiles')
 }
 
 async function checkTabLifecycle() {
@@ -417,7 +508,7 @@ try {
   await call('eval', { expression: "localStorage.setItem('session','A')", tabId })
   await assert.rejects(call('state', { tabId }, 'B'), /unknown or closed/)
   await call('open', { url: origin }, 'B')
-  assert.equal((await call('eval', { expression: "localStorage.getItem('session')" }, 'B')).value, 'null')
+  assert.equal((await call('eval', { expression: "localStorage.getItem('session')" }, 'B')).value, 'A')
   await call('reset', { confirm: true }, 'B')
   await call('close')
   await call('open', { url: origin })
@@ -430,6 +521,8 @@ try {
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   await checkBeforeUnload()
+  await checkSharedWindows()
+  await checkPrivateProfiles()
   await checkTabLifecycle()
   await checkFrameInputs()
   await checkSlowNavigation()

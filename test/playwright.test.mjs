@@ -20,7 +20,7 @@ test('backend selection and native browser defaults are explicit', () => {
     assert.equal(settings.options.channel, channel)
     assert.equal(settings.options.headless, true)
     assert.equal(settings.options.chromiumSandbox, true)
-    assert.equal(settings.mode, 'conversation')
+    assert.equal(settings.mode, 'shared')
   }
 })
 
@@ -34,7 +34,8 @@ test('profiles stay beneath a backend-specific directory and invalid settings fa
   assert.equal(launchSettings({ headless: true }, { BROWSER_USE_HEADLESS: '0' }).options.headless, true)
   assert.throws(() => launchSettings({}, { BROWSER_USE_HEADLESS: 'yes' }), /headless/)
   assert.throws(() => launchSettings({}, { BROWSER_USE_USER_DATA_DIR: 'relative' }), /absolute/)
-  assert.throws(() => launchSettings({}, { BROWSER_USE_SESSION_MODE: 'shared' }), /Electron/)
+  assert.equal(launchSettings({}, { BROWSER_USE_SESSION_MODE: 'conversation' }).mode, 'conversation')
+  assert.throws(() => launchSettings({}, { BROWSER_USE_SESSION_MODE: 'unknown' }), /session mode/)
 })
 
 test('cold queries and stale tab requests never open a browser or create a profile', async t => {
@@ -78,7 +79,7 @@ function pendingNavigation() {
     context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
     goto: (_url, options) => navigate(options), reload: navigate, goBack: navigate,
   })
-  const tab = createPage(page, { remove() {} }, {
+  const tab = createPage(page, { remove() {}, host: { trackFrames() {} } }, {
     downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
   })
   return { tab, page, cdp, started: started.promise, load }
@@ -184,7 +185,7 @@ test('switching tabs between chord keys releases only the modifier that reached 
     context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
   })
   const conversation = {
-    tabs: new Map(), syncNativeSelection: async () => events.length ? other : tab,
+    host: { trackFrames() {} }, tabs: new Map(), syncNativeSelection: async () => events.length ? other : tab,
   }
   const other = { id: 'b' }
   const tab = createPage(page, conversation, {
@@ -203,7 +204,7 @@ test('over-budget and disabled downloads are cancelled and cannot publish an art
   const calls = []
   const session = Object.assign(new EventEmitter(), { async send(method, params) { calls.push({ method, ...params }) } })
   let enabled = true
-  const manager = await store.attach(session, 'A', () => enabled)
+  const manager = await store.attach(session, () => 'A', () => enabled)
   for (const filename of ['oversize', 'disabled']) {
     const guid = randomUUID()
     session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: filename })
@@ -227,7 +228,7 @@ test('overlapping download starts share quota once Chromium reports their length
     BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES: '32', BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: '32',
   })
   const session = Object.assign(new EventEmitter(), { async send() {} })
-  const manager = await store.attach(session, 'A', () => true)
+  const manager = await store.attach(session, () => 'A', () => true)
   const [first, second] = [randomUUID(), randomUUID()]
   for (const guid of [first, second]) {
     session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'part.bin' })
@@ -247,6 +248,34 @@ test('overlapping download starts share quota once Chromium reports their length
   assert.equal(store.available(), 32)
 })
 
+test('browser-wide download events retain their frame owner and closing one conversation cancels only its transfers', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-owners-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, {})
+  const commands = []
+  const session = Object.assign(new EventEmitter(), { async send(method, params) { commands.push({ method, ...params }) } })
+  const manager = await store.attach(session, frame => ({ 'frame-a': 'A', 'frame-b': 'B' })[frame], () => true)
+  const begin = frameId => {
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, frameId, suggestedFilename: 'same.txt' })
+    writeFileSync(join(commands[0].downloadPath, guid), 'ok')
+    return guid
+  }
+  const a = begin('frame-a')
+  const b = begin('frame-b')
+  const other = begin('unknown')
+  manager.cancel('A', 'conversation closed')
+  assert.deepEqual(commands.filter(c => c.method === 'Browser.cancelDownload').map(c => c.guid), [other, a])
+  for (const guid of [a, b, other]) {
+    session.emit('Browser.downloadProgress', { guid, totalBytes: 2, receivedBytes: 2, state: 'completed' })
+  }
+  assert.deepEqual(store.list('A').map(d => [d.id, d.state]), [[a, 'failed']])
+  assert.deepEqual(store.list('B').map(d => [d.id, d.state]), [[b, 'completed']])
+  assert.equal(store.history.size, 2)
+  assert.equal(existsSync(join(commands[0].downloadPath, other)), false)
+  manager.dispose()
+})
+
 test('an unusable download directory is diagnosed at file use and does not prevent session setup', async t => {
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-pw-dir-'))
   t.after(() => rmSync(tmp, { recursive: true, force: true }))
@@ -255,7 +284,7 @@ test('an unusable download directory is diagnosed at file use and does not preve
   for (const root of [invalid, 'relative/path']) {
     const store = new DownloadStore(root, {})
     const session = Object.assign(new EventEmitter(), { async send() {} })
-    const manager = await store.attach(session, 'A', () => true)
+    const manager = await store.attach(session, () => 'A', () => true)
     const guid = randomUUID()
     session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'test.txt' })
     session.emit('Browser.downloadProgress', { guid, receivedBytes: 0, totalBytes: 0, state: 'canceled' })

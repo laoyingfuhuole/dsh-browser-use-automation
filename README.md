@@ -6,13 +6,18 @@
 
 | 配置 | 实验分支的行为 |
 | --- | --- |
-| 默认 | 每个对话首次操作时启动自己的无界面浏览器。标签共用该对话的登录资料。后续操作复用实例，主动关闭后再调用会重新启动。 |
+| 默认（`BROWSER_USE_SESSION_MODE=shared`） | 对话共用插件专用的持久登录资料。每个对话首次操作时分配独立的浏览器窗口，窗口内可开多个标签。关闭或重置只清理本对话的页面。退出网站账号会影响使用同一资料的对话。 |
 | `BROWSER_USE_HEADLESS=0` | 主动开启可见模式。也可在核心插件行配置 `headless: false`。普通 Chrome 窗口提供地址栏、标签栏和手动登录；启动和切换到另一个标签时可能切到前台。 |
 | `BROWSER_USE_CHANNEL=chrome/msedge` | 选择已安装的浏览器。非标准安装可设 `BROWSER_USE_EXECUTABLE_PATH` 为可执行文件的绝对路径。 |
-| `BROWSER_USE_SESSION_MODE=isolated` | 每个对话使用临时资料，关闭或重置后清除。默认的 `conversation` 模式将持久资料放在 `$DSH_HOME/browser-use/playwright/<channel>/<会话哈希>`。可用 `BROWSER_USE_USER_DATA_DIR` 指定其父目录。 |
+| `BROWSER_USE_SESSION_MODE=conversation` | 每个对话各自保存登录。先前实验版本的资料仍可用此模式访问。 |
+| `BROWSER_USE_SESSION_MODE=isolated` | 每个对话使用临时资料，关闭或重置后清除。 |
 | `BROWSER_USE_BACKEND=electron` | 使用 v0.9.0 的离屏窗口、Dock 菜单和跨对话共享登录。也可在核心插件行配置 `backend: electron`。 |
 
-环境变量要在启动 DSH 时传入；修改核心配置后重新加载插件。Playwright 使用单独的资料目录，第一次使用网站需要登录。一个对话中的多个原生标签和网页弹出的新标签都会进入 `browser_use_tabs`。在支持原生标签状态的 Chrome 上，工具可跟随同一窗口的手工切换；旧内核或同一对话人工拆出多个窗口时，请显式传 `tabId`。Chrome 默认拒绝摄像头、定位等浏览器权限。表单弹窗和上传仍走 DSH 会话审批，已有的网页授权不能转移给其他页面。
+环境变量在启动 DSH 时传入。修改核心配置后重新加载插件。共享资料保存在 `$DSH_HOME/browser-use/playwright/<channel>/shared`，原有的按对话资料仍保存在同级的会话哈希目录。`BROWSER_USE_USER_DATA_DIR` 可指定浏览器资料根目录。首次切换共享模式需登录一次，之后新对话可复用网站保存的登录。
+
+同一对话的原生标签和网页弹出的新标签都会进入该对话的 `browser_use_tabs`。在支持原生标签状态的 Chrome 上，工具可跟随同一窗口的手工切换。旧内核或同一对话人工拆出多个窗口时，请显式传 `tabId`。Chrome 默认拒绝摄像头、定位等浏览器权限。表单弹窗和上传由发起请求的 DSH 对话审批。
+
+需要扫码登录时，可以先在可见模式完成登录，关闭插件浏览器后，再用同一资料目录启动无界面模式。共享模式下，持久 Cookie 在浏览器重启后仍按网站设置的有效期生效。多个窗口同时运行时，如果某个窗口的所有页面都在等待原生弹框答复，请先在该对话处理弹框，再为它新建标签。
 
 Playwright 按当前选中的网页标签操作。举例来说，模型在 A 填表时，可以给 `browser_use_read` 传 B 的 `tabId` 切过去查资料，再给 `browser_use_type` 传 A 的 `tabId` 和 A 的输入框引用，切回 A 继续填写。插件在同一次调用内完成选标签和操作。省略 `tabId` 会沿用当前标签。同一对话的页面操作按顺序执行，查询下载或待审批请求不会切换页面。
 

@@ -181,7 +181,7 @@ export function createPage(page, conversation, client) {
         timer.unref()
       }
     })
-    await session.send('Page.enable')
+    await conversation.host.trackFrames(page, session)
     if (!client.settings.options.headless) {
       // Receive real native focus transitions when the user switches tabs.
       await session.send('Emulation.setFocusEmulationEnabled', { enabled: false })
@@ -246,6 +246,18 @@ export function createPage(page, conversation, client) {
     }
   }
   const tab = {
+    async openBlank(marker, signal) {
+      await ready
+      const { executionContextId } = await send('Page.createIsolatedWorld', {
+        frameId: tab.pageTargetId, worldName: 'dsh-tab-management',
+      })
+      signal.throwIfAborted()
+      const result = await send('Runtime.evaluate', {
+        expression: "void window.open(" + JSON.stringify(marker) + ", '_blank', 'noopener,noreferrer')",
+        contextId: executionContextId, userGesture: true,
+      })
+      if (result.exceptionDetails) throw new Error('Chrome could not open a tab in the conversation window')
+    },
     id, page, ready, ui,
     interruptInput() {
       if (active?.op === 'type') {

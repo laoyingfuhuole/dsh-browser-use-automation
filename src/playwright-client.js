@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import definitions from './components.json' with { type: 'json' }
-import { verifyInstallation } from './integrity.js'
+import { BrowserHost } from './playwright-browser.js'
 import { DownloadStore } from './playwright-downloads.js'
 import { createPage, untilAborted } from './playwright-page.js'
 import shared from '../host/page-actions.cjs'
@@ -22,8 +21,8 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   if (typeof headless !== 'boolean') throw new Error('headless must be boolean or BROWSER_USE_HEADLESS must be 0 or 1')
   const { width = 1400, height = 900 } = config
   const home = join(env.DSH_HOME || join(homedir(), '.dsh'), 'browser-use')
-  const mode = env.BROWSER_USE_SESSION_MODE ?? 'conversation'
-  if (!['conversation', 'isolated'].includes(mode)) throw new Error('Playwright supports conversation profiles or isolated temporary profiles. Select the Electron backend for shared cross-conversation login.')
+  const mode = env.BROWSER_USE_SESSION_MODE ?? 'shared'
+  if (!['shared', 'conversation', 'isolated'].includes(mode)) throw new Error('Playwright session mode must be shared, conversation or isolated.')
   return {
     root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright', channel),
     downloadDir: env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads'),
@@ -37,25 +36,6 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   }
 }
 
-function installPageUI(trackNativeTabs) {
-  const installed = Symbol.for('dsh-browser-use-automation.page-ui')
-  if (window[installed]) return
-  Object.defineProperty(window, installed, { value: true })
-  if (trackNativeTabs && window === window.top) {
-    const notify = event => { if (event.isTrusted) void window.__dshTabFocusChanged().catch(() => {}) }
-    window.addEventListener('focus', notify)
-    window.addEventListener('blur', notify)
-  }
-  Object.defineProperty(window, 'print', { value: () => { void window.__dshPageRequest('print').catch(() => {}) } })
-  for (const name of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) {
-    if (typeof window[name] !== 'function') continue
-    Object.defineProperty(window, name, { value: async () => {
-      await window.__dshPageRequest('unsupported')
-      throw new DOMException('File System Access pickers are unavailable', 'NotAllowedError')
-    } })
-  }
-}
-
 class Conversation {
   constructor(client, id) {
     this.client = client
@@ -66,17 +46,20 @@ class Conversation {
     this.tabQueue = Promise.resolve()
     this.tabTargets = new Map()
     this.backgroundPopups = new Set()
+    this.host = client.acquire(this)
     this.ready = this.start()
     this.ready.catch(() => {})
   }
 
   adopt(page) {
     if (this.pages.has(page)) return this.pages.get(page)
+    this.host.owners.set(page, this)
     const tab = createPage(page, this, this.client)
     this.pages.set(page, tab)
     this.tabs.set(tab.id, tab)
     if (!this.active) this.setActive(tab)
     page.on('popup', child => {
+      if (this.lifetime.signal.aborted) { void child.close().catch(() => {}); return }
       const popup = this.adopt(child)
       if (this.active === tab) this.setActive(popup)
       else {
@@ -90,6 +73,7 @@ class Conversation {
   }
 
   remove(tab) {
+    this.host.owners.delete(tab.page)
     this.pages.delete(tab.page)
     this.tabs.delete(tab.id)
     this.backgroundPopups.delete(tab)
@@ -105,55 +89,17 @@ class Conversation {
   }
 
   async start() {
-    verifyInstallation()
-    const { mode, root, options } = this.client.settings
-    const digest = createHash('sha256').update(this.id).digest('hex')
-    const profile = mode === 'isolated' ? '' : join(root, digest)
-    const { chromium } = await import('playwright-core')
-    this.lifetime.signal.throwIfAborted()
-    if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
-    let context
     try {
-      context = await chromium.launchPersistentContext(profile, options)
-    } catch (cause) {
-      throw new Error('Could not start ' + (options.executablePath || options.channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
-    }
-    this.context = context
-    context.once('close', () => {
-      this.lifetime.abort(new Error('browser closed'))
-      this.downloads?.dispose()
-      this.client.forget(this)
-    })
-    try {
+      await this.host.ready
       this.lifetime.signal.throwIfAborted()
-      context.on('page', page => this.adopt(page))
-      await context.exposeBinding('__dshPageRequest', ({ page, frame }, kind) => {
-        if (!['print', 'unsupported'].includes(kind)) return
-        this.pages.get(page)?.ui.add(kind, { url: frame.url().slice(0, 2048), message: kind === 'print' ? '网页请求打印，请使用 browser_use_pdf。' : '不支持文件系统选择器。' }, undefined, frame)
-      })
-      if (!options.headless) {
-        await context.exposeBinding('__dshTabFocusChanged', ({ page, frame }) => {
-          if (frame === page.mainFrame() && this.tabs.size > 1) this.refreshNativeSelection()
-        })
-      }
-      await context.addInitScript(installPageUI, !options.headless)
-      for (const page of context.pages()) {
-        this.adopt(page)
-        for (const frame of page.frames()) {
-          try { await frame.evaluate(installPageUI, !options.headless) } catch (error) {
-            // A replacement document already receives the registered init script.
-            if (!frame.isDetached() && !page.isClosed() && !/execution context was destroyed/i.test(error.message)) throw error
-          }
-        }
-      }
-      if (!this.active) this.adopt(await context.newPage())
-      const browserSession = await context.browser().newBrowserCDPSession()
-      this.browserSession = browserSession
-      this.downloads = await this.client.downloads.attach(browserSession, this.id, () => this.client.groups.has('files') && !this.lifetime.signal.aborted)
-      await this.active.ready
+      this.context = this.host.context
+      this.browserSession = this.host.session
+      const page = await this.host.openWindow(this)
+      await this.adopt(page).ready
       this.lifetime.signal.throwIfAborted()
     } catch (error) {
-      await context.close().catch(() => {})
+      this.lifetime.abort(error)
+      await this.release()
       throw error
     }
   }
@@ -182,7 +128,14 @@ class Conversation {
     const guarded = [...this.backgroundPopups]
     const session = this.browserSession
     const { targetInfos } = await session.send('Target.getTargets', { filter: [{ type: 'tab' }] })
-    const selected = targetInfos.filter(info => info.embedderData?.tabActive)
+    let selected = targetInfos.filter(info => info.embedderData?.tabActive)
+    if (selected.length > 1) {
+      const inWindow = await Promise.all(selected.map(async info => {
+        const bounds = await session.send('Browser.getWindowForTarget', { targetId: info.targetId }).catch(() => null)
+        return bounds?.windowId === this.windowId
+      }))
+      selected = selected.filter((_, index) => inWindow[index])
+    }
     // Older Chromium and multiple user-created windows may not identify a unique active tab.
     if (selected.length !== 1) return
     const targetId = selected[0].targetId
@@ -273,17 +226,18 @@ class Conversation {
 
   tabAction(action, id, first, signal) {
     return this.enqueue(signal, async () => {
-      if (action === 'new' && !first) this.setActive(this.adopt(await this.context.newPage()))
+      if (action === 'new' && !first) this.setActive(this.adopt(await this.host.newTab(this, signal)))
       else if (action === 'select') {
         const native = await this.syncNativeSelection()
         await this.activate(this.target(id), native, signal)
       } else if (action === 'close') {
         const tab = this.target(id)
-        if (this.tabs.size === 1) this.adopt(await this.context.newPage())
+        if (this.tabs.size === 1) this.adopt(await this.host.newTab(this, signal, true))
         signal.throwIfAborted()
         await tab.page.close()
       }
       if (action === 'list' || action === 'close') {
+        await Promise.all(this.host.routing)
         const native = await this.syncNativeSelection()
         // On older Chromium, explicitly select the fallback before reporting it.
         if (this.followSelectionAfterClose) await this.activate(this.target(), native, signal)
@@ -296,7 +250,18 @@ class Conversation {
   async close() {
     this.lifetime.abort(new Error('conversation closed'))
     await this.ready.catch(() => {})
-    if (this.context) await this.context.close()
+    await this.release()
+  }
+
+  async release() {
+    if (!this.host.members.delete(this)) return
+    this.host.windows.delete(this.windowId)
+    this.host.downloads?.cancel(this.id, 'conversation closed')
+    if (!this.host.members.size) {
+      await this.host.close()
+    } else {
+      await Promise.all([...this.pages.keys()].map(page => page.close().catch(() => {})))
+    }
   }
 }
 
@@ -304,10 +269,26 @@ export class PlaywrightClient {
   constructor(config, env = process.env) {
     this.settings = launchSettings(config, env)
     this.downloads = new DownloadStore(this.settings.downloadDir, env)
+    this.hosts = new Map()
     this.conversations = new Map()
     this.closing = new Map()
     this.groups = new Set()
     this.disposed = false
+  }
+
+  acquire(conversation) {
+    const { mode, root } = this.settings
+    const key = mode === 'shared' ? 'shared' : createHash('sha256').update(conversation.id).digest('hex')
+    let host = this.hosts.get(key)
+    if (!host || host.closing || host.closed) {
+      const profile = mode === 'isolated' ? '' : join(root, key)
+      const previous = host?.closing
+      host = new BrowserHost(this, profile, previous)
+      this.hosts.set(key, host)
+      host.onClosed = () => { if (this.hosts.get(key) === host) this.hosts.delete(key) }
+    }
+    host.members.add(conversation)
+    return host
   }
 
   capabilities() { return { files: this.groups.has('files'), requests: this.groups.has('requests') } }
@@ -316,8 +297,8 @@ export class PlaywrightClient {
     this.groups = new Set(groups)
     for (const conversation of this.conversations.values()) {
       for (const tab of conversation.tabs.values()) tab.ui.setEnabled(this.capabilities())
-      if (!this.groups.has('files')) conversation.downloads?.cancel()
     }
+    if (!this.groups.has('files')) for (const host of this.hosts.values()) host.downloads?.cancel()
   }
 
   forget(conversation) {
