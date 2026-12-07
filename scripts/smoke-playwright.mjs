@@ -208,7 +208,12 @@ async function checkTabLifecycle() {
   await tool('tabs', { action: 'select', tabId: b.tabId })
   const closed = await tool('tabs', { action: 'close', tabId: b.tabId })
   const { targetInfos } = await conversation.browserSession.send('Target.getTargets', { filter: [{ type: 'tab' }] })
-  const [selected] = targetInfos.filter(info => info.embedderData?.tabActive)
+  const activeTabs = targetInfos.filter(info => info.embedderData?.tabActive)
+  const windows = await Promise.all(activeTabs.map(info =>
+    conversation.browserSession.send('Browser.getWindowForTarget', { targetId: info.targetId })))
+  const selectedTabs = activeTabs.filter((_, i) => windows[i].windowId === conversation.windowId)
+  assert.equal(selectedTabs.length, 1, 'one selected tab in the conversation window')
+  const [selected] = selectedTabs
   assert.equal(closed.tabs.find(tab => tab.id === closed.activeTabId).url, selected.url)
   assert.equal((await tool('state')).url, selected.url)
 
