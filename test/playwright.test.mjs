@@ -1,0 +1,376 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { BrowserCore } from '../src/core.js'
+import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
+import { launchSystemBrowser } from '../src/playwright-browser.js'
+import { DownloadStore } from '../src/playwright-downloads.js'
+import { downloadFilename } from '../src/download-quota.js'
+import { createPage, untilAborted } from '../src/playwright-page.js'
+
+test('long download names preserve extensions and complete Unicode code points within 180 bytes', () => {
+  for (const [original, expected] of [
+    ['汉'.repeat(110) + '.txt', '汉'.repeat(58) + '.txt'],
+    ['🍎'.repeat(70) + '.文档', '🍎'.repeat(43) + '.文档'],
+    ['a'.repeat(180), 'a'.repeat(180)],
+    ['.' + 'a'.repeat(200), '.' + 'a'.repeat(179)],
+    ['a.' + 'z'.repeat(200), 'a.' + 'z'.repeat(178)],
+    ['con.' + 'z'.repeat(176), '_co.' + 'z'.repeat(176)],
+    ['CON.txt', '_CON.txt'],
+    ['..\\plain?.txt. ', 'plain_.txt'],
+  ]) {
+    const name = downloadFilename(original)
+    assert.equal(name, expected)
+    assert.ok(Buffer.byteLength(name) <= 180)
+  }
+})
+
+test('the only backend is Playwright and browser selection follows platform defaults', () => {
+  assert.ok(new BrowserCore().client instanceof PlaywrightClient)
+  assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof PlaywrightClient)
+  for (const [platform, channels] of [['darwin', ['chrome']], ['win32', ['chrome', 'msedge']], ['linux', ['chrome']]]) {
+    const settings = launchSettings({}, {}, platform)
+    assert.deepEqual(settings.channels, channels)
+    assert.equal(settings.options.headless, true)
+    assert.equal(settings.options.chromiumSandbox, true)
+    assert.equal(settings.mode, 'shared')
+  }
+})
+
+test('profiles stay beneath a backend-specific directory and invalid settings fail before launch', () => {
+  const env = { BROWSER_USE_USER_DATA_DIR: tmpdir(), BROWSER_USE_SESSION_MODE: 'isolated', BROWSER_USE_HEADLESS: '1' }
+  const settings = launchSettings({}, env, 'darwin')
+  assert.equal(settings.root, join(tmpdir(), 'playwright'))
+  assert.deepEqual(settings.options.viewport, { width: 1400, height: 900 })
+  assert.equal(settings.mode, 'isolated')
+  assert.equal(launchSettings({}, { BROWSER_USE_HEADLESS: '0' }).options.headless, false)
+  assert.equal(launchSettings({ headless: true }, { BROWSER_USE_HEADLESS: '0' }).options.headless, true)
+  assert.throws(() => launchSettings({}, { BROWSER_USE_HEADLESS: 'yes' }), /headless/)
+  assert.throws(() => launchSettings({}, { BROWSER_USE_USER_DATA_DIR: 'relative' }), /absolute/)
+  assert.equal(launchSettings({}, { BROWSER_USE_SESSION_MODE: 'conversation' }).mode, 'conversation')
+  assert.throws(() => launchSettings({}, { BROWSER_USE_SESSION_MODE: 'unknown' }), /session mode/)
+})
+
+function windowsLauncher(t, failures = {}, env = {}, config = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-channel-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const settings = launchSettings(config, { BROWSER_USE_USER_DATA_DIR: root, ...env }, 'win32')
+  const calls = []
+  const chromium = { async launchPersistentContext(profile, { channel, executablePath }) {
+    calls.push({ profile, channel, executablePath })
+    const browser = executablePath ?? channel
+    if (failures[browser]) throw failures[browser]
+    return browser
+  } }
+  return { root: settings.root, calls, launch: key => launchSystemBrowser(chromium, settings, key) }
+}
+
+const missingChrome = new Error("browserType.launchPersistentContext: Chromium distribution 'chrome' is not found at C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\nRun \"npx playwright install chrome\"")
+const missingEdge = new Error("browserType.launchPersistentContext: Chromium distribution 'msedge' is not found")
+
+test('Windows uses installed Chrome first and opens its existing shared profile', async t => {
+  const { launch, calls, root } = windowsLauncher(t)
+  assert.equal(await launch('shared'), 'chrome')
+  assert.deepEqual(calls, [{ profile: join(root, 'chrome', 'shared'), channel: 'chrome', executablePath: undefined }])
+})
+
+test('Windows falls back to the Edge profile only when Chrome is missing', async t => {
+  const { launch, calls, root } = windowsLauncher(t, { chrome: missingChrome })
+  assert.equal(await launch('shared'), 'msedge')
+  assert.deepEqual(calls.map(({ profile }) => profile), [join(root, 'chrome', 'shared'), join(root, 'msedge', 'shared')])
+  assert.equal(await launch(''), 'msedge')
+  assert.deepEqual(calls.slice(2).map(({ profile }) => profile), ['', ''])
+})
+
+test('Windows reports both missing browsers and preserves other launch errors', async t => {
+  const both = windowsLauncher(t, { chrome: missingChrome, msedge: missingEdge })
+  await assert.rejects(both.launch(''), /Google Chrome.*Microsoft Edge.*BROWSER_USE_EXECUTABLE_PATH/)
+  assert.deepEqual(both.calls.map(call => call.channel), ['chrome', 'msedge'])
+
+  const locked = new Error("browserType.launchPersistentContext: profile is in use\nChromium distribution 'chrome' is not found")
+  const chrome = windowsLauncher(t, { chrome: locked })
+  await assert.rejects(chrome.launch(''), error => error.cause === locked)
+  assert.deepEqual(chrome.calls.map(call => call.channel), ['chrome'])
+
+  const edge = windowsLauncher(t, { chrome: missingChrome, msedge: locked })
+  await assert.rejects(edge.launch(''), error => error.cause === locked && /Could not start msedge/.test(error.message))
+})
+
+test('Windows honors explicit browser choices and keeps the existing executable override profile', async t => {
+  const pinned = windowsLauncher(t, { chrome: missingChrome }, { BROWSER_USE_CHANNEL: 'chrome' })
+  await assert.rejects(pinned.launch(''), error => error.cause === missingChrome)
+  assert.deepEqual(pinned.calls.map(call => call.channel), ['chrome'])
+
+  const edge = windowsLauncher(t, {}, { BROWSER_USE_CHANNEL: 'chrome' }, { channel: 'msedge' })
+  assert.equal(await edge.launch('shared'), 'msedge')
+  assert.deepEqual(edge.calls.map(call => call.profile), [join(edge.root, 'msedge', 'shared')])
+
+  const executablePath = join(tmpdir(), 'custom-browser.exe')
+  for (const [env, namespace] of [[{}, 'msedge'], [{ BROWSER_USE_CHANNEL: 'chrome' }, 'chrome']]) {
+    const custom = windowsLauncher(t, {}, { ...env, BROWSER_USE_EXECUTABLE_PATH: executablePath })
+    assert.equal(await custom.launch('shared'), executablePath)
+    assert.deepEqual(custom.calls, [{ profile: join(custom.root, namespace, 'shared'), executablePath, channel: undefined }])
+  }
+})
+
+test('cold queries and stale tab requests never open a browser or create a profile', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-lazy-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const client = new PlaywrightClient({}, { DSH_HOME: root })
+  client.configureComponents(['basic', 'files', 'requests'])
+  const call = (op, component, rest) => client.call(op, { component, conversationId: 'A', ...rest })
+  assert.deepEqual(await call('tabs', 'basic', { action: 'list' }), { activeTabId: '', tabs: [] })
+  assert.deepEqual(await call('requests', 'requests'), { requests: [], audit: [] })
+  assert.deepEqual(await call('downloads', 'files'), { downloads: [] })
+  await assert.rejects(call('state', 'basic', { tabId: 'from another conversation' }), /unknown/)
+  await assert.rejects(call('pdf', 'basic'), /unavailable/)
+  client.configureComponents(['files'])
+  await assert.rejects(call('upload', 'files', { requestId: 'unknown' }), /disabled/)
+  assert.equal(client.isReady(), false)
+  assert.equal(existsSync(join(root, 'browser-use')), false)
+  await client.dispose()
+  await assert.rejects(call('downloads', 'files'), /disposed/)
+})
+
+test('cancelled waits return immediately while the underlying operation settles', async () => {
+  const controller = new AbortController()
+  const operation = Promise.withResolvers()
+  const result = untilAborted(operation.promise, controller.signal)
+  controller.abort(new Error('disabled'))
+  await assert.rejects(result, /disabled/)
+  operation.reject(new Error('backend disconnected'))
+})
+
+function pendingNavigation() {
+  const started = Promise.withResolvers()
+  const load = Promise.withResolvers()
+  function navigate(options) { started.resolve(options); return load.promise }
+  const cdp = Object.assign(new EventEmitter(), { async send(method) {
+    if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page-a' } }
+    if (method === 'Page.getNavigationHistory') return { currentIndex: 1 }
+    assert.equal(method, 'Page.enable', 'unexpected CDP command: ' + method)
+  } })
+  const page = Object.assign(new EventEmitter(), {
+    context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
+    goto: (_url, options) => navigate(options), reload: navigate, goBack: navigate,
+  })
+  const tab = createPage(page, { remove() {}, host: { trackFrames() {} } }, {
+    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
+  })
+  return { tab, page, cdp, started: started.promise, load }
+}
+
+for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 10000]]) {
+  test(op + ' reports its deadline while queued work waits for the actual navigation', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { tab, started, load } = pendingNavigation()
+    const signal = new AbortController().signal
+    const timeout = assert.rejects(tab.run(op, { url: 'https://example.test/' }, signal),
+      new RegExp('navigation timed out after ' + timeoutMs + 'ms'))
+    const { signal: navigationSignal, ...options } = await started
+    assert.deepEqual(options, { waitUntil: 'load', timeout: 0 })
+    t.mock.timers.tick(timeoutMs)
+    await timeout
+    assert.equal(navigationSignal.aborted, false)
+    const order = []
+    const first = tab.deferUntilIdle(() => order.push(1), signal)
+    const cancelled = new AbortController()
+    const skipped = tab.deferUntilIdle(() => order.push(2), cancelled.signal)
+    const last = tab.deferUntilIdle(() => order.push(3), signal)
+    cancelled.abort(new Error('cancel queued work'))
+    await assert.rejects(skipped, /cancel queued work/)
+    assert.deepEqual(order, [])
+    if (op === 'reload') load.reject(new Error('navigation failed'))
+    else load.resolve(null)
+    await Promise.all([first, last])
+    assert.deepEqual(order, [1, 3])
+    assert.equal(tab.deferUntilIdle(() => assert.fail('no pending navigation'), signal), undefined)
+  })
+}
+
+test('a queued reload can itself time out without releasing later page operations', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { tab, page, started, load } = pendingNavigation()
+  const signal = new AbortController().signal
+  const openTimeout = assert.rejects(tab.run('navigate', { url: 'https://example.test/' }, signal), /timed out/)
+  await started
+  t.mock.timers.tick(15000)
+  await openTimeout
+
+  const reloading = Promise.withResolvers()
+  const secondLoad = Promise.withResolvers()
+  page.reload = () => { reloading.resolve(); return secondLoad.promise }
+  const reloadTimeout = assert.rejects(tab.deferUntilIdle(() => tab.run('reload', {}, signal), signal), /timed out/)
+  let inspected = false
+  const state = tab.deferUntilIdle(() => { inspected = true }, signal)
+  load.resolve(null)
+  await reloading.promise
+  t.mock.timers.tick(10000)
+  await reloadTimeout
+  assert.equal(inspected, false)
+  secondLoad.resolve(null)
+  await state
+  assert.equal(inspected, true)
+})
+
+test('closing a tab with a cancelled navigation rejects its waiting operations', async () => {
+  const { tab, page, started, load } = pendingNavigation()
+  const caller = new AbortController()
+  const opened = tab.run('navigate', { url: 'https://example.test/' }, caller.signal)
+  await started
+  caller.abort(new Error('user cancelled'))
+  await assert.rejects(opened, /user cancelled/)
+  const waiting = tab.deferUntilIdle(() => assert.fail('closed page ran a queued command'), new AbortController().signal)
+  page.emit('close')
+  await assert.rejects(waiting, /tab closed/)
+  load.reject(new Error('target closed'))
+})
+
+test('a cancelled evaluation defers its next operation until the original script settles', async () => {
+  const { tab, cdp } = pendingNavigation()
+  await tab.ready
+  const started = Promise.withResolvers()
+  const script = Promise.withResolvers()
+  cdp.send = method => {
+    assert.equal(method, 'Runtime.evaluate')
+    started.resolve()
+    return script.promise
+  }
+  const caller = new AbortController()
+  const reading = tab.run('eval', { expression: 'document.title' }, caller.signal)
+  await started.promise
+  caller.abort(new Error('cancel reading'))
+  await assert.rejects(reading, /cancel reading/)
+  let dispatched = false
+  const next = tab.deferUntilIdle(() => { dispatched = true }, new AbortController().signal)
+  assert.ok(next instanceof Promise)
+  assert.equal(dispatched, false)
+  script.resolve({ result: { value: 'done' } })
+  await next
+  assert.equal(dispatched, true)
+})
+
+test('switching tabs between chord keys releases only the modifier that reached the original tab', async () => {
+  const events = []
+  const cdp = Object.assign(new EventEmitter(), { async send(method, params) {
+    if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page-a' } }
+    if (method === 'Input.dispatchKeyEvent') events.push([params.type, params.key])
+  } })
+  const page = Object.assign(new EventEmitter(), {
+    context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
+  })
+  const conversation = {
+    host: { trackFrames() {} }, tabs: new Map(), syncNativeSelection: async () => events.length ? other : tab,
+  }
+  const other = { id: 'b' }
+  const tab = createPage(page, conversation, {
+    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
+  })
+  conversation.tabs.set(tab.id, tab).set(other.id, other)
+  conversation.active = tab
+  await assert.rejects(tab.run('key', { key: 'Shift+Space' }, new AbortController().signal), /selected tab changed/i)
+  assert.deepEqual(events, [['keyDown', 'Shift'], ['keyUp', 'Shift']])
+})
+
+test('over-budget and disabled downloads are cancelled and cannot publish an artifact', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-download-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, { BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: '8' })
+  const calls = []
+  const session = Object.assign(new EventEmitter(), { async send(method, params) { calls.push({ method, ...params }) } })
+  let enabled = true
+  const manager = await store.attach(session, () => 'A', () => enabled)
+  for (const filename of ['oversize', 'disabled']) {
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: filename })
+    writeFileSync(join(calls[0].downloadPath, guid), '0123456789')
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 10, totalBytes: 10, state: 'completed' })
+    assert.ok(calls.some(command => command.method === 'Browser.cancelDownload' && command.guid === guid))
+    assert.equal(store.list('A').at(-1).state, 'failed')
+    assert.equal(store.list('A').at(-1).path, undefined)
+    assert.equal(existsSync(join(calls[0].downloadPath, guid)), false)
+    enabled = false
+  }
+  assert.deepEqual(store.list('B'), [])
+  manager.dispose()
+  assert.equal(existsSync(calls[0].downloadPath), false)
+})
+
+test('overlapping download starts share quota once Chromium reports their lengths', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-quota-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, {
+    BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES: '32', BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES: '32',
+  })
+  const session = Object.assign(new EventEmitter(), { async send() {} })
+  const manager = await store.attach(session, () => 'A', () => true)
+  const [first, second] = [randomUUID(), randomUUID()]
+  for (const guid of [first, second]) {
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'part.bin' })
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 0, totalBytes: 0, state: 'inProgress' })
+  }
+  const progress = (guid, totalBytes) => session.emit('Browser.downloadProgress', {
+    guid, receivedBytes: 1, totalBytes, state: 'inProgress',
+  })
+  progress(first, 0)
+  assert.equal(store.available(), 0, 'an unknown-length transfer reserves its maximum')
+  progress(first, 16)
+  assert.equal(store.available(), 16)
+  progress(second, 16)
+  assert.equal(store.available(), 0)
+  assert.ok(store.list('A').every(d => !d.error && d.totalBytes === 16))
+  manager.dispose()
+  assert.equal(store.available(), 32)
+})
+
+test('browser-wide download events retain their frame owner and closing one conversation cancels only its transfers', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pw-owners-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const store = new DownloadStore(root, {})
+  const commands = []
+  const session = Object.assign(new EventEmitter(), { async send(method, params) { commands.push({ method, ...params }) } })
+  const manager = await store.attach(session, frame => ({ 'frame-a': 'A', 'frame-b': 'B' })[frame], () => true)
+  const begin = frameId => {
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, frameId, suggestedFilename: 'same.txt' })
+    writeFileSync(join(commands[0].downloadPath, guid), 'ok')
+    return guid
+  }
+  const a = begin('frame-a')
+  const b = begin('frame-b')
+  const other = begin('unknown')
+  manager.cancel('A', 'conversation closed')
+  assert.deepEqual(commands.filter(c => c.method === 'Browser.cancelDownload').map(c => c.guid), [other, a])
+  for (const guid of [a, b, other]) {
+    session.emit('Browser.downloadProgress', { guid, totalBytes: 2, receivedBytes: 2, state: 'completed' })
+  }
+  assert.deepEqual(store.list('A').map(d => [d.id, d.state]), [[a, 'failed']])
+  assert.deepEqual(store.list('B').map(d => [d.id, d.state]), [[b, 'completed']])
+  assert.equal(store.history.size, 2)
+  assert.equal(existsSync(join(commands[0].downloadPath, other)), false)
+  manager.dispose()
+})
+
+test('an unusable download directory is diagnosed at file use and does not prevent session setup', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-pw-dir-'))
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const invalid = join(tmp, 'not-a-directory')
+  writeFileSync(invalid, 'fixture')
+  for (const root of [invalid, 'relative/path']) {
+    const store = new DownloadStore(root, {})
+    const session = Object.assign(new EventEmitter(), { async send() {} })
+    const manager = await store.attach(session, () => 'A', () => true)
+    const guid = randomUUID()
+    session.emit('Browser.downloadWillBegin', { guid, suggestedFilename: 'test.txt' })
+    session.emit('Browser.downloadProgress', { guid, receivedBytes: 0, totalBytes: 0, state: 'canceled' })
+    const [failure] = store.list('A')
+    assert.equal(failure.state, 'failed')
+    assert.match(failure.error, /not-a-directory|BROWSER_USE_DOWNLOAD_DIR/)
+    assert.equal(failure.path, undefined)
+    manager.dispose()
+  }
+})

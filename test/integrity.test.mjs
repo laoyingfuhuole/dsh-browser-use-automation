@@ -6,11 +6,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const paths = ['package.json', 'index.js', 'src/client.js', 'src/runtime.js', 'src/tools.js', 'src/integrity.js',
+const paths = [
+  'package.json', 'index.js', 'src/tools.js', 'src/integrity.js', 'cordis.patch.yml',
+  'src/playwright-client.js', 'src/playwright-page.js', 'src/playwright-browser.js', 'src/playwright-downloads.js',
+  'src/page-actions.js', 'src/page-requests.js', 'src/download-quota.js',
   'src/core.js', 'src/component.js', 'src/components.json', 'src/prompts.js',
   'src/basic.js', 'src/read.js', 'src/files.js', 'src/requests.js', 'src/eval.js',
-  'host/toolbar.html', 'host/toolbar.css', 'host/toolbar.js', 'host/toolbar-preload.cjs',
-  'host/main.cjs', 'host/native-ui.cjs', 'host/native-preload.cjs', 'host/download-quota.cjs', 'cordis.patch.yml', 'README.md', 'LICENSE']
+  'README.md', 'LICENSE',
+]
 
 async function fixture(t, changeManifest) {
   const root = mkdtempSync(join(tmpdir(), 'browser-use-integrity-'))
@@ -39,15 +42,15 @@ test('complete package verifies independently of the checkout', async t => {
   const h = await fixture(t)
   const result = h.module.verifyInstallation()
   assert.equal(result.version, '0.3.5')
-  assert.equal(result.filesChecked, 24)
+  assert.equal(result.filesChecked, paths.length - 2)
   assert.equal(result.manifestFiles, paths.length)
 })
 
 test('modified or missing runtime files are rejected', async t => {
   for (const missing of [false, true]) {
     const h = await fixture(t)
-    if (missing) unlinkSync(join(h.root, 'host/main.cjs'))
-    else writeFileSync(join(h.root, 'host/main.cjs'), 'modified')
+    if (missing) unlinkSync(join(h.root, 'src/page-actions.js'))
+    else writeFileSync(join(h.root, 'src/page-actions.js'), 'modified')
     assert.throws(() => h.module.verifyInstallation(), mismatch)
   }
 })
@@ -56,7 +59,7 @@ test('non-runtime documentation may change while runtime code changes still fail
   const h = await fixture(t)
   writeFileSync(join(h.root, 'README.md'), 'documentation changed')
   assert.doesNotThrow(() => h.module.verifyInstallation())
-  writeFileSync(join(h.root, 'src/client.js'), 'runtime code changed')
+  writeFileSync(join(h.root, 'src/playwright-client.js'), 'runtime code changed')
   assert.throws(() => h.module.verifyInstallation(), mismatch)
 })
 
@@ -67,7 +70,7 @@ test('changing manifest after module load requires reload', async t => {
 })
 
 for (const [name, mutate] of [
-  ['required runtime omitted', value => { delete value.files['host/main.cjs'] }],
+  ['required runtime omitted', value => { delete value.files['src/page-actions.js'] }],
   ['unsupported schema', value => { value.schema = 99 }],
   ['invalid checksum', value => { value.files['index.js'] = 'not-a-hash' }],
   ['parent traversal', value => { value.files['../outside'] = 'a'.repeat(64) }],
@@ -78,3 +81,15 @@ for (const [name, mutate] of [
     assert.throws(() => h.module.verifyInstallation(), mismatch)
   })
 }
+
+test('release attestation consumes the tarball tested on macOS and Windows', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  const smoke = workflow.split('\n  packed-playwright:\n')[1].split('\n  attest-release:\n')[0]
+  assert.match(smoke, /needs: package/)
+  for (const os of ['macos-latest', 'windows-latest']) assert.ok(smoke.includes(os))
+  assert.match(smoke, /name: tested-npm-tarball/)
+  assert.match(smoke, /npm install .*release\/\*\.tgz/)
+  const attest = workflow.split('\n  attest-release:\n')[1]
+  assert.match(attest, /needs: \[test, package, packed-playwright\]/)
+  assert.match(attest, /name: tested-npm-tarball/)
+})

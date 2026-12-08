@@ -1,8 +1,9 @@
 export const corePrompt = [
-  'The browser is a background Electron host shared by enabled browser components. Each conversation owns a tabbed window. Each tab has its own page, refs and operation queue;',
-  'login storage is shared by default, unless the host is configured for isolated in-memory sessions. Tool calls never focus native windows. Keep pages across turns. Cancellation cannot undo effects;',
-  'never automatically retry mutations, close or reset. Enable the relevant component when a capability is unavailable.',
-  'Browser UI remains intercepted even when features are off; disabled file or request features reject instead of showing OS dialogs.',
+  'Use the system Chromium browser through Playwright. Each conversation owns its own window and tabs.',
+  'The default browser is headless. When the user explicitly configures visible mode, its native address bar and tabs are available.',
+  'A page tool with tabId selects that browser tab before acting and leaves it selected. Without tabId it uses the selected tab. To fill A using information from B, read B with its tabId, then type with A’s tabId and A’s snapshot ref. No separate select call is required.',
+  'Conversations share persistent website login by default. Closing or resetting a conversation closes only its own pages. Separate persistent or temporary profiles are configurable. Browser permissions are denied.',
+  'Cancellation cannot undo effects. Inspect state before continuing. Never automatically repeat a mutation, close or reset.',
 ].join(' ')
 
 export const componentPrompts = {

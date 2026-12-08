@@ -1,9 +1,10 @@
-import { HostClient } from './client.js'
+import { PlaywrightClient } from './playwright-client.js'
 
 export class BrowserCore {
   constructor(config = {}, client) {
     this.config = config
-    this.client = client ?? new HostClient({
+    this.client = client ?? new PlaywrightClient({
+      ...config,
       width: Number.isInteger(config.width) && config.width > 0 ? config.width : 1400,
       height: Number.isInteger(config.height) && config.height > 0 ? config.height : 900,
       components: [],
@@ -18,10 +19,10 @@ export class BrowserCore {
     const controller = new AbortController()
     const lease = {
       signal: controller.signal,
-      isReady: () => this.client.isReady(),
-      call: (op, payload, signal, approveInstall) => {
+      isReady: id => this.client.isReady(id),
+      call: (op, payload, signal) => {
         if (controller.signal.aborted) return Promise.reject(controller.signal.reason)
-        return this.client.call(op, { ...payload, component: group }, AbortSignal.any([controller.signal, ...signal ? [signal] : []]), approveInstall)
+        return this.client.call(op, { ...payload, component: group }, AbortSignal.any([controller.signal, ...signal ? [signal] : []]))
       },
       dispose: () => {
         if (this.leases.get(group) !== lease) return
@@ -39,6 +40,6 @@ export class BrowserCore {
     if (this.disposed) return
     this.disposed = true
     for (const lease of this.leases.values()) lease.dispose()
-    this.client.dispose()
+    return this.client.dispose()
   }
 }
