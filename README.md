@@ -4,7 +4,7 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 ## 安装和升级
 
-此分支是 1.0 的候选版本。可从本分支通过 CI 的运行下载 `tested-npm-tarball`，解压得到用于测试的 `.tgz`。在单独的 DSH 测试 profile 中，将同名依赖指向该文件的绝对路径，例如 `file:C:/Downloads/dsh-browser-use-automation-1.0.0-rc.1.tgz`，并在 `dsh.profile.bundles` 中启用 `dsh-browser-use-automation`。按该 profile 原有方式安装依赖并重载 DSH。正式版本沿用原 npm 包和 dshmarket 条目。[分支 CI](https://github.com/laoyingfuhuole/dsh-browser-use-automation/actions/workflows/ci.yml?query=branch%3Aexperiment%2Fplaywright)
+此分支是 1.0 的候选版本。可从 GitHub 预发布版下载经 CI 验证的 `.tgz` 安装包。在单独的 DSH 测试 profile 中，将同名依赖指向该文件的绝对路径，例如 `file:C:/Downloads/dsh-browser-use-automation-1.0.0-rc.2.tgz`，并在 `dsh.profile.bundles` 中启用 `dsh-browser-use-automation`。按该 profile 原有方式安装依赖并重载 DSH。正式版本沿用原 npm 包和 dshmarket 条目。[下载 rc.2](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.0.0-rc.2)
 
 需要 Node.js 22.19 或以上版本、兼容的 DeepSeek Harness 和已安装的浏览器。macOS 默认使用 Google Chrome。Windows 优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。Chrome 已安装但启动失败时，工具会报告具体原因。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
 
@@ -73,9 +73,9 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 ## 网页请求与文件
 
-网页弹框和离页确认由发起请求的对话处理。使用 `browser_use_requests` 查看来源和内容，`browser_use_respond` 在接受前请求 DSH 主对话审批。上传需要同时启用文件和网页请求组件，用户须批准实际接收文件的页面和具体路径。取消、跳过或关闭组件会使待审操作失效。浏览器权限默认拒绝，包括定位、通知和剪贴板。网页打印可导出 PDF，File System Access 选择器报告为不支持。
+网页弹框和离页确认由发起请求的对话处理。使用 `browser_use_requests` 查看来源和内容，`browser_use_respond` 在接受前请求 DSH 主对话审批。上传需要同时启用文件和网页请求组件，用户须批准实际接收文件的页面和具体路径。动态创建、尚未插入页面的文件输入框也可以上传。插件在审批前和派发前核对原始输入框，已失效的目标会从待处理列表移除。浏览器权限默认拒绝，包括定位、通知和剪贴板。网页打印可导出 PDF，File System Access 选择器报告为不支持。
 
-下载按来源对话归属，默认保存在 `$DSH_HOME/browser-use/downloads`。用 `browser_use_downloads` 查询，完成后使用返回的路径。可用 `BROWSER_USE_DOWNLOAD_DIR` 指定绝对目录。单文件默认上限 256 MiB，最多同时 4 个，目录预算 2 GiB。对应配置为 `BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES`、`BROWSER_USE_DOWNLOAD_MAX_CONCURRENT`、`BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES`。
+下载按来源对话归属，默认保存在 `$DSH_HOME/browser-use/downloads`。用 `browser_use_downloads` 查询，完成后使用返回的路径。超长文件名按 180 个 UTF-8 字节截短，优先保留最后一个扩展名。可用 `BROWSER_USE_DOWNLOAD_DIR` 指定绝对目录。单文件默认上限 256 MiB，最多同时 4 个，目录预算 2 GiB。对应配置为 `BROWSER_USE_DOWNLOAD_MAX_FILE_BYTES`、`BROWSER_USE_DOWNLOAD_MAX_CONCURRENT`、`BROWSER_USE_DOWNLOAD_MAX_DIRECTORY_BYTES`。
 
 ## 开发验证与发布
 

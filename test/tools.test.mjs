@@ -308,7 +308,7 @@ test('turning request handling off aborts a file-component approval and never di
   } })
   const requestController = new AbortController()
   h.register({ names: ['browser_use_upload'], approvalSignal: () => requestController.signal })
-  h.client.result = { requests: [{ id: 'upload', kind: 'upload', url: 'https://example.test', message: 'Upload' }], audit: [] }
+  h.client.result = { id: 'upload', kind: 'upload', url: 'https://example.test', message: 'Upload' }
   const work = h.definitions.get('browser_use_upload').execute({ requestId: 'upload', paths: ['/fixture/file.txt'] }, h.exec)
   await new Promise(resolve => setImmediate(resolve))
   assert.ok(question)
@@ -397,7 +397,7 @@ test('skipped/negative approval never accepts a browser request or uploads files
     h.register()
     h.client.call = async (op, payload) => {
       h.calls.push({ op, payload })
-      if (op === 'requests') return { requests: [{ id: 'file', kind: 'upload', url: 'https://example.test', message: 'Upload' }], audit: [] }
+      if (op === 'prepareUpload') return { id: 'file', kind: 'upload', url: 'https://example.test', message: 'Upload' }
       return { id: 'file', accepted: false }
     }
     const result = await h.definitions.get('browser_use_upload').execute({ requestId: 'file', paths: ['/fixture/report.pdf'] }, h.exec)
@@ -457,7 +457,11 @@ test('approved file selection uses the original input once and records the resul
   ui.registerFileInput({ url: 'https://example.test/', message: 'Choose a file', multiple: false }, {
     check() {}, select(paths) { selections.push(paths) }, dispose() { disposed++ },
   })
-  h.client.call = (op, payload) => op === 'requests' ? ui.status() : ui.upload(payload.requestId, payload.paths, () => {})
+  h.client.call = (op, payload) => {
+    if (op === 'requests') return ui.status()
+    if (op === 'prepareUpload') return ui.prepareUpload(payload.requestId)
+    return ui.upload(payload.requestId, payload.paths, () => {})
+  }
   const inspect = h.definitions.get('browser_use_requests')
   const upload = h.definitions.get('browser_use_upload')
   const status = await inspect.execute({}, h.exec)
@@ -485,7 +489,7 @@ test('file upload approval shows exact paths and current request id remains boun
   h.register()
   h.client.call = async (op, payload) => {
     h.calls.push({ op, payload })
-    if (op === 'requests') return { requests: [{ id: 'file', kind: 'upload', url: 'https://example.test/upload', message: 'Upload' }], audit: [] }
+    if (op === 'prepareUpload') return { id: 'file', kind: 'upload', url: 'https://example.test/upload', message: 'Upload' }
     throw new Error('stale browser request')
   }
   await assert.rejects(h.definitions.get('browser_use_upload').execute({ requestId: 'file', paths: ['/fixture/quoted file.pdf'] }, h.exec), /stale browser request/)
@@ -493,6 +497,41 @@ test('file upload approval shows exact paths and current request id remains boun
   assert.match(reviewed, /\/fixture\/quoted file.pdf/)
   assert.equal(h.calls.at(-1).payload.requestId, 'file')
 })
+
+for (const stage of ['before approval', 'during approval', 'dispatch']) {
+  test('an upload target failure ' + stage + ' retires the request exactly once', async t => {
+    let approvals = 0
+    let checks = 0
+    let attempts = 0
+    let disposals = 0
+    const h = await fixture(t, { ask: async ({ questions: [q] }) => {
+      approvals++
+      return { answers: [{ id: q.id, selected: [q.intent.approve] }] }
+    } })
+    const ui = createPageRequests({ version: () => 1, interrupt() {}, assertLive() {}, enabled: { requests: true, files: true } })
+    const path = join(h.directory, 'test.txt')
+    writeFileSync(path, 'fixture')
+    ui.registerFileInput({ url: 'https://example.test', multiple: false }, {
+      check() {
+        checks++
+        if (stage === 'before approval' || (stage === 'during approval' && checks === 2)) throw new Error('invalid input')
+      },
+      select() { attempts++; throw new Error('dispatch failed') },
+      dispose() { disposals++ },
+    })
+    h.client.call = (op, payload) => op === 'prepareUpload' ? ui.prepareUpload(payload.requestId) : ui.upload(payload.requestId, payload.paths, () => {})
+    h.register()
+    const { id } = ui.status().requests[0]
+    const upload = () => h.definitions.get('browser_use_upload').execute({ requestId: id, paths: [path] }, h.exec)
+    await assert.rejects(upload(), stage === 'dispatch' ? /dispatch failed/ : /invalid input/)
+    assert.equal(ui.status().requests.length, 0)
+    assert.equal(ui.status().audit[0].outcome, stage === 'dispatch' ? 'upload-dispatch-failed' : 'upload-target-invalid')
+    await assert.rejects(upload(), /stale/)
+    assert.equal(approvals, Number(stage !== 'before approval'))
+    assert.equal(attempts, Number(stage === 'dispatch'))
+    assert.equal(disposals, 1)
+  })
+}
 
 test('snapshot renderer preserves refs and clearly reports empty or truncated results', async t => {
   const h = await fixture(t)

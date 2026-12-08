@@ -9,7 +9,25 @@ import { BrowserCore } from '../src/core.js'
 import { PlaywrightClient, launchSettings } from '../src/playwright-client.js'
 import { launchSystemBrowser } from '../src/playwright-browser.js'
 import { DownloadStore } from '../src/playwright-downloads.js'
+import { downloadFilename } from '../src/download-quota.js'
 import { createPage, untilAborted } from '../src/playwright-page.js'
+
+test('long download names preserve extensions and complete Unicode code points within 180 bytes', () => {
+  for (const [original, expected] of [
+    ['汉'.repeat(110) + '.txt', '汉'.repeat(58) + '.txt'],
+    ['🍎'.repeat(70) + '.文档', '🍎'.repeat(43) + '.文档'],
+    ['a'.repeat(180), 'a'.repeat(180)],
+    ['.' + 'a'.repeat(200), '.' + 'a'.repeat(179)],
+    ['a.' + 'z'.repeat(200), 'a.' + 'z'.repeat(178)],
+    ['con.' + 'z'.repeat(176), '_co.' + 'z'.repeat(176)],
+    ['CON.txt', '_CON.txt'],
+    ['..\\plain?.txt. ', 'plain_.txt'],
+  ]) {
+    const name = downloadFilename(original)
+    assert.equal(name, expected)
+    assert.ok(Buffer.byteLength(name) <= 180)
+  }
+})
 
 test('the only backend is Playwright and browser selection follows platform defaults', () => {
   assert.ok(new BrowserCore().client instanceof PlaywrightClient)

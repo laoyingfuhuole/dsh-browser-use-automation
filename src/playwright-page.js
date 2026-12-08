@@ -40,6 +40,14 @@ async function focusedFrame(page) {
   }
 }
 
+function checkFileInput(el, requireConnected) {
+  if (!(el instanceof HTMLInputElement) || el.type !== 'file' || el.ownerDocument !== document || el.webkitdirectory) {
+    throw new Error('Upload requires an HTML file input in its original document. Directory pickers are unsupported.')
+  }
+  if (requireConnected && !el.isConnected) throw new Error('The original upload input was removed.')
+  return el.isConnected
+}
+
 export function createPage(page, conversation, client) {
   const id = randomUUID()
   const lifetime = new AbortController()
@@ -109,23 +117,28 @@ export function createPage(page, conversation, client) {
   page.on('filechooser', async chooser => {
     const revision = version
     const element = chooser.element()
+    const dispose = () => element.dispose().catch(() => {})
+    let frame, wasConnected
     try {
-      const frame = await element.ownerFrame()
-      if (!frame || frame.isDetached() || revision !== version || lifetime.signal.aborted) {
-        await element.dispose()
-        return
-      }
+      frame = await element.ownerFrame()
+      wasConnected = await element.evaluate(checkFileInput, false)
+    } catch (error) {
+      if (!lifetime.signal.aborted && revision === version && frame && !frame.isDetached()) ui.rejectFileInput(error.message)
+      await dispose()
+      return
+    }
+    if (!frame || frame.isDetached() || revision !== version || lifetime.signal.aborted) {
+      await dispose()
+      return
+    }
+    try {
       ui.registerFileInput({
         url: frame.url().slice(0, 2048), multiple: chooser.isMultiple(),
         message: '网页请求选择上传文件，请确认来源和文件路径。',
       }, {
-        async check() {
-          if (!await element.evaluate(el => el.isConnected && el instanceof HTMLInputElement && el.type === 'file' && !el.webkitdirectory)) {
-            throw new Error('upload target must be a connected HTML file input, not a directory picker')
-          }
-        },
-        select: files => element.setInputFiles(files, { timeout: 10_000 }),
-        dispose: () => element.dispose().catch(() => {}),
+        check: () => element.evaluate(checkFileInput, wasConnected),
+        select: files => chooser.setFiles(files, { timeout: 10_000 }),
+        dispose,
       }, frame)
     } catch (error) { active?.interrupt.abort(error) }
   })

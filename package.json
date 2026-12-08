@@ -1,6 +1,6 @@
 {
   "name": "dsh-browser-use-automation",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0-rc.2",
   "description": "面向 DeepSeek Harness 的后台浏览器自动化插件，使用 Playwright 驱动系统 Chrome 或 Edge，支持多对话独立窗口和共享登录。",
   "type": "module",
   "main": "index.js",

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { join, resolve, sep } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -306,6 +306,65 @@ async function checkSlowNavigation() {
   await tool('close', {})
 }
 
+async function checkFilePickersAndNames() {
+  const id = 'file-picker-regressions'
+  const tool = (name, args = {}) => call(name, args, id)
+  await tool('open', { url: origin })
+  const page = core.client.conversations.get(id).active.page
+  await page.evaluate(() => {
+    const button = document.createElement('button')
+    button.id = 'choose'
+    button.textContent = 'Choose file'
+    button.onclick = () => {
+      const input = document.createElement('input')
+      input.type = 'file'
+      input.onchange = () => { button.textContent = input.files[0].name }
+      input.showPicker()
+    }
+    document.body.append(button)
+    const directory = document.createElement('input')
+    directory.type = 'file'
+    directory.webkitdirectory = true
+    directory.id = 'directory'
+    document.body.append(directory)
+  })
+  const { elements } = await tool('snapshot')
+  const click = selector => tool('click', { ref: elements.find(el => el.selector === selector).ref })
+  const file = join(directory, 'picker.txt')
+  writeFileSync(file, 'test upload')
+  await assert.rejects(click('#choose'), /upload request is pending/i)
+  const request = (await tool('requests')).requests.find(r => r.kind === 'upload')
+  const approvalCount = approvals.length
+  assert.equal((await tool('upload', { requestId: request.id, paths: [file] })).files, 1)
+  assert.equal(await page.locator('#choose').textContent(), 'picker.txt')
+  assert.equal(approvals.length, approvalCount + 1)
+  assert.deepEqual((await tool('requests')).requests, [])
+
+  await assert.rejects(click('#directory'), /directory pickers are unsupported/i)
+  assert.deepEqual((await tool('requests')).requests, [])
+  await assert.rejects(click('#upload'), /upload request is pending/i)
+  const stale = (await tool('requests')).requests.find(r => r.kind === 'upload')
+  await page.locator('#upload').evaluate(el => el.replaceWith(el.cloneNode()))
+  await assert.rejects(tool('upload', { requestId: stale.id, paths: [file] }), /original upload input was removed/i)
+  assert.deepEqual((await tool('requests')).requests, [])
+  assert.equal(await page.locator('#upload').evaluate(el => el.files.length), 0)
+  assert.equal(approvals.length, approvalCount + 1)
+
+  await page.evaluate(() => {
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(new Blob(['long name fixture']))
+    link.download = '测'.repeat(72) + '.txt'
+    link.click()
+  })
+  const saved = await poll(async () => (await tool('downloads')).downloads.find(d => d.state === 'completed' || d.error))
+  assert.equal(saved.state, 'completed', saved.error)
+  assert.equal(saved.filename, '测'.repeat(58) + '.txt')
+  assert.equal(basename(saved.path), saved.filename)
+  assert.equal(readFileSync(saved.path, 'utf8'), 'long name fixture')
+  await tool('close')
+  console.log('PASS: detached file picker, invalid targets before approval, Unicode download extension')
+}
+
 try {
   apply(ctx)
   mountComponent(ctx, 'basic')
@@ -515,6 +574,7 @@ try {
   await checkPrivateProfiles()
   await checkTabLifecycle()
   await checkFrameInputs()
+  await checkFilePickersAndNames()
   await checkSlowNavigation()
   assert.equal(covered.size, 24)
   console.log('PASS: beforeunload stay/leave, cancelled script across tabs, native selection after close, frame-scoped upload, closed-shadow editor, partial fast input, initial print')

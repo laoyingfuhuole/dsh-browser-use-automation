@@ -329,7 +329,7 @@ export class PlaywrightClient {
     if (this.disposed) throw new Error('browser core is disposed')
     if (typeof id !== 'string' || !id.trim()) throw new Error('missing conversation ID')
     if (!this.groups.has(component) || !definitions[component]?.operations.includes(op)) throw new Error('browser component disabled or operation unavailable')
-    if (['requests', 'respond', 'upload'].includes(op) && !this.groups.has('requests')) throw new Error('webpage request-handling component disabled')
+    if (['requests', 'respond', 'upload', 'prepareUpload'].includes(op) && !this.groups.has('requests')) throw new Error('webpage request-handling component disabled')
     if (op === 'downloads') return { downloads: this.downloads.list(id) }
     if (this.closing.has(id)) {
       await untilAborted(this.closing.get(id), signal)
@@ -349,7 +349,7 @@ export class PlaywrightClient {
     if (first) {
       if (tabId !== undefined) throw new Error('unknown or closed browser tab')
       if (op === 'requests') return { requests: [], audit: [] }
-      if (op === 'respond' || op === 'upload') throw new Error('stale browser request')
+      if (['respond', 'upload', 'prepareUpload'].includes(op)) throw new Error('stale browser request')
       conversation = new Conversation(this, id)
       this.conversations.set(id, conversation)
       conversation.ready.catch(() => this.forget(conversation))
@@ -366,10 +366,11 @@ export class PlaywrightClient {
       }
       return result
     }
-    if (op === 'upload' || op === 'respond') {
+    if (op === 'upload' || op === 'respond' || op === 'prepareUpload') {
       const tab = tabId === undefined ? [...conversation.tabs.values()].find(t => t.ui.status().requests.some(r => r.id === args.requestId)) : conversation.target(tabId)
       if (!tab) throw new Error('stale browser request')
       if (op === 'respond') return tab.ui.resolve(args.requestId, args.accept, args.value)
+      if (op === 'prepareUpload') return { ...await tab.ui.prepareUpload(args.requestId), tabId: tab.id }
       return tab.ui.upload(args.requestId, args.paths, () => signal.throwIfAborted())
     }
     const job = {}

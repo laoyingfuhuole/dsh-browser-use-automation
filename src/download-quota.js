@@ -1,12 +1,26 @@
 import { lstatSync, opendirSync } from 'node:fs'
-import { join, basename, win32 } from 'node:path'
+import { join, basename, extname, win32 } from 'node:path'
+
+function fitFilename(name) {
+  const limit = 180
+  if (Buffer.byteLength(name) <= limit) return name
+  let extension = extname(name)
+  // An oversized suffix must still leave room for at least one complete stem character.
+  if (Buffer.byteLength(extension) + Buffer.byteLength(String.fromCodePoint(name.codePointAt(0))) > limit) extension = ''
+  let remaining = limit - Buffer.byteLength(extension)
+  let stem = ''
+  for (const char of name) {
+    remaining -= Buffer.byteLength(char)
+    if (remaining < 0) break
+    stem += char
+  }
+  return (stem + extension).replace(/[. ]+$/g, '') || 'download'
+}
 
 export function downloadFilename(name) {
   const suggested = basename(win32.basename(name))
-  const characters = Array.from(suggested.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').replace(/[. ]+$/g, ''))
-  while (Buffer.byteLength(characters.join(''), 'utf8') > 180) characters.pop()
-  let filename = characters.join('') || 'download'
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(filename)) filename = '_' + filename
+  const filename = fitFilename(suggested.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').replace(/[. ]+$/g, '') || 'download')
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(filename)) return fitFilename('_' + filename)
   return filename
 }
 

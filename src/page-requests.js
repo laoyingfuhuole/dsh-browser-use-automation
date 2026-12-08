@@ -58,6 +58,20 @@ export function createPageRequests({ printToPDF, version, interrupt, assertLive,
     }
     return result?.then ? result.then(confirmed) : confirmed()
   }
+  async function prepareUpload(id) {
+    const entry = get(id, 'upload')
+    try {
+      await entry.input.check()
+    } catch (error) {
+      if (pending.get(id) === entry) {
+        pending.delete(id)
+        remember(entry.request, 'upload-target-invalid')
+        await entry.input.dispose()
+      }
+      throw error
+    }
+    return get(id, 'upload').request
+  }
   function invalidate(predicate = () => true) {
     for (const [id, entry] of pending) {
       if (!predicate(entry)) continue
@@ -88,6 +102,11 @@ export function createPageRequests({ printToPDF, version, interrupt, assertLive,
       pending.delete(id)
       remember(entry.request, accepted ? 'accepted-in-browser' : 'dismissed-in-browser')
     },
+    rejectFileInput(reason) {
+      remember({ id: randomBytes(16).toString('hex'), kind: 'upload' }, 'upload-target-invalid')
+      interrupt(reason)
+    },
+    prepareUpload,
     registerFileInput(detail, input, sourceFrame) {
       const request = add('upload', detail, () => input.dispose(), sourceFrame)
       if (request) pending.get(request.id).input = input
@@ -107,13 +126,18 @@ export function createPageRequests({ printToPDF, version, interrupt, assertLive,
         accessSync(canonical, constants.R_OK)
         return canonical
       })
-      await entry.input.check()
+      await prepareUpload(id)
       guard()
       if (get(id, 'upload') !== entry) throw new Error('upload request changed')
       pending.delete(id)
       // 一次性消耗已审核请求；失败可能已产生页面效果，不把它恢复为可重复上传的授权。
-      remember(entry.request, 'upload-dispatched')
-      try { await entry.input.select(files) } finally { await entry.input.dispose() }
+      try {
+        await entry.input.select(files)
+        remember(entry.request, 'upload-dispatched')
+      } catch (error) {
+        remember(entry.request, 'upload-dispatch-failed')
+        throw error
+      } finally { await entry.input.dispose() }
       guard()
       return { id, files: files.length }
     },

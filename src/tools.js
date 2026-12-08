@@ -488,8 +488,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
         || args.paths.some(path => typeof path !== 'string' || !isAbsolute(path) || /[\u0000-\u001f\u007f]/.test(path))) {
         throw new TypeError('upload requires 1–32 absolute file paths without control characters')
       }
-      const request = await pendingRequest(args.requestId, exec)
-      if (request.kind !== 'upload') throw new Error('request is not an HTML file chooser')
+      const request = await call('prepareUpload', { requestId: args.requestId }, exec)
       if (!await approve(exec, '是否允许向此网页提供以下文件？', `来源：${request.url}\n文件：\n${args.paths.join('\n')}`)) {
         await call('respond', { ...request.tabId ? { tabId: request.tabId } : {}, requestId: request.id, accept: false }, exec)
         return { id: request.id, files: 0 }
