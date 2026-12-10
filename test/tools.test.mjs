@@ -228,9 +228,26 @@ test('empty assertions fail without RPC and multiple conditions use AND with saf
   h.client.result = { ok: true, value: 'true' }
   assert.equal((await tool.execute({ selector: '#target', text, url: '/ok', js: '2 > 1' }, h.exec)).pass, true)
   const expression = h.calls.at(-1).payload.expression
-  assert.equal(vm.runInNewContext(expression, page), true)
+  assert.equal(await vm.runInNewContext(expression, page), true)
   page.document.body.innerText = 'different'
-  assert.equal(vm.runInNewContext(expression, page), false)
+  assert.equal(await vm.runInNewContext(expression, page), false)
+})
+
+test('assertions check resolved values, report rejections and short-circuit unmet conditions', async t => {
+  const page = pageHarness()
+  const h = await fixture(t)
+  h.register()
+  h.client.call = (op, payload) => page.run(op, payload)
+  const check = args => h.definitions.get('browser_use_assert').execute(args, h.exec)
+  for (const value of ['false', '0', 'null', 'undefined', '""']) {
+    assert.equal((await check({ js: `Promise.resolve(${value})` })).pass, false)
+  }
+  assert.equal((await check({ text: 'Fixture', js: 'Promise.resolve(42)' })).pass, true)
+  const rejected = await check({ js: 'Promise.reject(new Error("verification failed"))' })
+  assert.equal(rejected.pass, false)
+  assert.match(rejected.detail, /verification failed/)
+  assert.equal((await check({ text: 'missing', js: '(document.title = "should not run")' })).pass, false)
+  assert.equal(page.document.title, 'Fixture')
 })
 
 test('assertions report false values and page exceptions as failure', async t => {

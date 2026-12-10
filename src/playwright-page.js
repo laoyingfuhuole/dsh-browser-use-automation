@@ -3,6 +3,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { createPageActions } from './page-actions.js'
 import { createPageRequests } from './page-requests.js'
 
+const loadingInspections = new Set(['state', 'screenshot', 'snapshot', 'read'])
+
 export function untilAborted(promise, signal) {
   return new Promise((resolve, reject) => {
     const cancel = () => reject(signal.reason)
@@ -53,6 +55,7 @@ export function createPage(page, conversation, client) {
   const lifetime = new AbortController()
   let version = 0
   let active
+  let navigation
   let queue = Promise.resolve()
   let deferred
   let session
@@ -166,7 +169,7 @@ export function createPage(page, conversation, client) {
     // navigation watcher when the user chooses to stay on the page.
     session.on('Page.javascriptDialogOpening', event => {
       metadata = event
-      leavingNavigation = event.type === 'beforeunload' ? active?.navigation : undefined
+      leavingNavigation = event.type === 'beforeunload' ? navigation?.controller : undefined
       registerDialog()
     })
     session.on('Page.javascriptDialogClosed', event => {
@@ -184,11 +187,11 @@ export function createPage(page, conversation, client) {
       registerDialog()
       if (browserDialog === dialog) {
         // A popup may open a dialog before the CDP session sees its origin.
-        const navigation = dialog.type() === 'beforeunload' ? active?.navigation : undefined
+        const leaving = dialog.type() === 'beforeunload' ? navigation?.controller : undefined
         const timer = setTimeout(() => {
           if (browserDialog !== dialog) return
           browserDialog = undefined
-          void dialog.dismiss().then(() => navigation?.abort(), () => {})
+          void dialog.dismiss().then(() => leaving?.abort(), () => {})
         }, 250)
         timer.unref()
       }
@@ -201,6 +204,22 @@ export function createPage(page, conversation, client) {
     tab.pageTargetId = (await send('Target.getTargetInfo')).targetInfo.targetId
   })()
   ready.catch(() => {})
+  async function startNavigation(op, args, options, signal) {
+    if (op === 'navigate') {
+      if (!['http:', 'https:', 'data:'].includes(new URL(args.url).protocol)) throw new Error('unsupported URL protocol')
+      return page.goto(args.url, options)
+    }
+    if (op === 'reload') return page.reload(options)
+    const history = await send('Page.getNavigationHistory')
+    if (!history.currentIndex) throw new Error('no previous page in this tab history')
+    signal.throwIfAborted()
+    return page.goBack(options)
+  }
+
+  function canInspectLoadingPage(op) {
+    return navigation?.timedOut && loadingInspections.has(op)
+  }
+
   async function dispatch(op, args) {
     // A user may enter a local file or Chrome settings in the native address bar.
     // Only public web documents and the initial blank page are automation targets.
@@ -214,29 +233,24 @@ export function createPage(page, conversation, client) {
       case 'back': {
         const job = active
         const timeoutMs = op === 'navigate' ? 15_000 : 10_000
-        // Report the deadline to the caller, but keep the original Playwright
-        // navigation alive in this tab's queue until it loads, fails or closes.
-        job.navigation = new AbortController()
-        const options = { waitUntil: 'load', timeout: 0, signal: job.navigation.signal }
-        const timer = setTimeout(() => job.interrupt.abort(new DOMException(
-          `navigation timed out after ${timeoutMs}ms; this tab may still be loading`, 'TimeoutError',
-        )), timeoutMs)
-        let response
-        try {
-          if (op === 'navigate') {
-            if (!['http:', 'https:', 'data:'].includes(new URL(args.url).protocol)) throw new Error('unsupported URL protocol')
-            response = await page.goto(args.url, options)
-          } else if (op === 'reload') response = await page.reload(options)
-          else {
-            const history = await send('Page.getNavigationHistory')
-            if (!history.currentIndex) throw new Error('no previous page in this tab history')
-            assertOperation()
-            response = await page.goBack(options)
-          }
-        } finally {
+        // The caller can time out while Chrome is still loading subresources.
+        // Retain the original load as a barrier for input and subsequent navigation.
+        const pending = { controller: new AbortController(), version, timedOut: false }
+        navigation = pending
+        const options = { waitUntil: 'load', timeout: 0, signal: pending.controller.signal }
+        const load = startNavigation(op, args, options, job.signal)
+        const timer = setTimeout(() => {
+          pending.timedOut = true
+          job.interrupt.abort(new DOMException(
+            `navigation timed out after ${timeoutMs}ms; this tab may still be loading`, 'TimeoutError',
+          ))
+        }, timeoutMs)
+        function finished() {
           clearTimeout(timer)
-          job.navigation = undefined
+          navigation = undefined
         }
+        pending.settled = load.then(finished, finished)
+        const response = await untilAborted(load, job.signal)
         assertOperation()
         if (response?.status() >= 400) throw new Error('navigation failed: HTTP ' + response.status())
         return actions.snapshot()
@@ -276,12 +290,13 @@ export function createPage(page, conversation, client) {
         active.interrupt.abort(new Error('Selected tab changed during input. Inspect the field before continuing.'))
       }
     },
-    deferUntilIdle(resume, caller) {
-      if (!active && !deferred) return
+    deferUntilIdle(resume, caller, op) {
+      // Inspections may pass writes waiting for load, never an active page operation.
+      if (!active && (canInspectLoadingPage(op) || (!navigation && !deferred))) return
       const signal = AbortSignal.any([caller, lifetime.signal])
       // Preserve arrival order, even if an earlier deferred operation starts
       // another navigation and reports its own timeout before the load finishes.
-      const result = (deferred ?? Promise.resolve()).then(() => queue).then(() => {
+      const result = (deferred ?? Promise.resolve()).then(() => queue).then(() => navigation?.settled).then(() => {
         signal.throwIfAborted()
         return resume()
       })
@@ -298,8 +313,12 @@ export function createPage(page, conversation, client) {
       const signal = AbortSignal.any([caller, lifetime.signal, interrupt.signal])
       const result = queue.then(async () => {
         await ready
+        if (navigation && !canInspectLoadingPage(op)) await navigation.settled
         signal.throwIfAborted()
         ui.assertUnblocked()
+        if (navigation && navigation.version === version) {
+          throw new Error('Navigation has not committed a new document yet. Check the tab again shortly.')
+        }
         active = Object.assign(job, { op, interrupt, signal })
         try { return await dispatch(op, args) } finally { active = undefined }
       })

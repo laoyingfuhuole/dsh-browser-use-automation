@@ -192,6 +192,34 @@ for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 
   })
 }
 
+test('timed-out loads allow inspections only on the new document and keep writes ordered', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { tab, page, cdp, started, load } = pendingNavigation()
+  const signal = new AbortController().signal
+  const opening = assert.rejects(tab.run('navigate', { url: 'https://example.test/' }, signal), /timed out/)
+  await started
+  t.mock.timers.tick(15000)
+  await opening
+  await assert.rejects(tab.run('screenshot', {}, signal), /not committed/)
+  const frame = {}
+  page.mainFrame = () => frame
+  page.emit('framenavigated', frame)
+  cdp.send = async method => {
+    assert.equal(method, 'Page.captureScreenshot')
+    return { data: 'jpeg' }
+  }
+  let mutated = false
+  const write = tab.deferUntilIdle(() => { mutated = true }, signal, 'eval')
+  for (const op of ['state', 'screenshot', 'snapshot', 'read']) {
+    assert.equal(tab.deferUntilIdle(() => assert.fail('unexpected deferral'), signal, op), undefined)
+  }
+  assert.equal((await tab.run('screenshot', {}, signal)).base64, 'jpeg')
+  assert.equal(mutated, false)
+  load.resolve(null)
+  await write
+  assert.equal(mutated, true)
+})
+
 test('a queued reload can itself time out without releasing later page operations', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { tab, page, started, load } = pendingNavigation()

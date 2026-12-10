@@ -659,7 +659,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       selector: { type: 'string', description: 'CSS selector that must match an element.' },
       text: { type: 'string', description: 'Text that must appear in the body.' },
       url: { type: 'string', description: 'Substring the current URL must contain.' },
-      js: { type: 'string', description: 'JavaScript expression that must be truthy.' },
+      js: { type: 'string', description: 'JavaScript expression whose resolved value must be truthy. A rejected promise fails the assertion.' },
     },
     output: {
       schema: {
@@ -686,7 +686,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       if (hasCondition(args.url)) checks.push(`location.href.includes(${JSON.stringify(args.url)})`)
       // js 与上面的普通文本不同，本来就是要执行的页面表达式，不应 JSON.stringify。
       // 多项条件保持 &&（AND）语义：全部通过才成功，前项为假时后项会短路、不执行。
-      if (hasCondition(args.js)) checks.push(`Boolean(${args.js})`)
+      if (hasCondition(args.js)) checks.push(`(async () => Boolean(await (${args.js})))()`)
       if (checks.length === 0) {
         throw new TypeError('browser_use_assert requires at least one non-empty selector, text, url, or js condition.')
       }

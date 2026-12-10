@@ -4,7 +4,7 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 ## 安装和升级
 
-在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`，也可执行 `dsh plugin add dsh-browser-use-automation`。如需手动安装，将 DSH profile 的同名依赖指向下载的 `.tgz` 绝对路径，并在 `dsh.profile.bundles` 中启用 `dsh-browser-use-automation`，再安装依赖并重载 DSH。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.0.0)
+在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`，也可执行 `dsh plugin add dsh-browser-use-automation`。如需手动安装，将 DSH profile 的同名依赖指向下载的 `.tgz` 绝对路径，并在 `dsh.profile.bundles` 中启用 `dsh-browser-use-automation`，再安装依赖并重载 DSH。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.0.1)
 
 需要 Node.js 22.19 或以上版本、兼容的 DeepSeek Harness 和已安装的浏览器。macOS 默认使用 Google Chrome。Windows 优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。Chrome 已安装但启动失败时，工具会报告具体原因。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
 
@@ -28,7 +28,9 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 正文读取支持选择器、长度预算和 `nextCursor`，适合长页面。范围快照和 `includeSelectors: false` 可减少模型收到的内容。输入有 `human` 和 `fast` 两种模式，都会在光标处输入或替换选区。导航或重新快照会使旧 ref 失效。输入取消后应先检查实际内容，再决定是否继续。
 
-打开页面超过 15 秒，刷新或后退超过 10 秒时工具会报告超时。原页面仍在加载时，同标签后续操作会等待，其他标签可以继续使用。快照和正文读取以顶层文档为范围。截图输出 JPEG 文件，PDF 导出当前页面。截图目录可在核心组件指定 `screenshotDir`，窗口尺寸可通过 `width` 和 `height` 设置，默认 1400 × 900。
+打开页面超过 15 秒，刷新或后退超过 10 秒时工具会报告超时。超时后，如果浏览器已切换到新文档，即使图片等资源还在加载，也可查询状态、截图、获取快照和读取正文。此时内容可能不完整。点击、输入、脚本和后续导航仍按顺序等待加载结束，其他标签可以继续使用。
+
+快照和正文读取以顶层文档为范围。截图输出 JPEG 文件，PDF 导出当前页面。截图目录可在核心组件指定 `screenshotDir`，窗口尺寸可通过 `width` 和 `height` 设置，默认 1400 × 900。
 
 ## 工具与组件
 
@@ -62,7 +64,7 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 | `browser_use_pdf` | 后台导出当前页面为 PDF，不调用实体打印机或系统打印框 |
 | `browser_use_eval` | 执行页面 JavaScript |
 | `browser_use_wait` | 等待加载、选择器、文本或 URL；非法选择器立即报错，有效条件超时返回 `ready: false` |
-| `browser_use_assert` | 校验选择器、文本、URL 或 JS 真值 |
+| `browser_use_assert` | 校验选择器、文本、URL 或 JS 真值。异步表达式按 Promise 的完成值判断，拒绝时断言失败 |
 | `browser_use_state` | URL、标题、readyState、首段可见文本 |
 | `browser_use_read` | 读取顶层页面或 CSS 区域的渲染文本，支持长度预算、截断提示和 nextCursor 续读，不刷新 ref |
 | `browser_use_back` / `browser_use_reload` | 后退 / 刷新 |

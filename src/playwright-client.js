@@ -220,7 +220,7 @@ class Conversation {
       // A slow tab must not hold the conversation's selection lock. Reacquire
       // that lock and select the original target when its page queue is ready.
       const deferred = tab.deferUntilIdle(
-        () => this.enqueue(signal, async () => perform(await this.syncNativeSelection())), signal,
+        () => this.enqueue(signal, async () => perform(await this.syncNativeSelection())), signal, op,
       )
       if (deferred) return { deferred }
       return { value: await perform(native) }

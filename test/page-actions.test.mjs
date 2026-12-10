@@ -33,6 +33,18 @@ test('snapshot refs stay usable after reading but expire after refresh, navigati
   await assert.rejects(a.run('hover', { ref: fresh.ref }), /stale/)
 })
 
+test('target resolution overrides CSS smooth scrolling before testing the hit point', async () => {
+  const page = pageHarness()
+  const [{ ref }] = (await page.run('snapshot')).elements
+  let inView = false
+  page.element.scrollIntoView = options => { inView = options.behavior === 'instant' }
+  page.document.elementFromPoint = () => inView ? page.element : null
+  assert.equal((await page.run('hover', { ref })).dispatched, true)
+  page.document.elementFromPoint = () => page.document.body
+  await assert.rejects(page.run('click', { ref }), /covered/)
+  assert.equal(page.commands.some(event => event.params?.type === 'mousePressed'), false)
+})
+
 test('Space and Enter dispatch default text while modifier shortcuts and key releases omit it', async () => {
   for (const [key, text] of [['Space', ' '], ['Enter', '\r'], ['Shift+Enter', '\r'], ['Mod+Space', undefined]]) {
     const page = pageHarness()

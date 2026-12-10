@@ -179,7 +179,8 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
     const point = await evaluate(`(() => {
       const el = globalThis[${JSON.stringify(elementRegistryKey)}]?.get(${JSON.stringify(ref)})
       if (!el || !el.isConnected || el.ownerDocument !== document) throw new Error('snapshot element was removed; take a new snapshot')
-      el.scrollIntoView({ block: 'center', inline: 'center' })
+      // Hit-test the final position even on sites with CSS smooth scrolling.
+      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' })
       const rect = el.getBoundingClientRect()
       const style = getComputedStyle(el)
       if (rect.width < 4 || rect.height < 4 || style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0 || el.disabled || el.closest('[inert]')) throw new Error('snapshot element is not interactable; take a new snapshot')

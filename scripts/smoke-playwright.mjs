@@ -39,7 +39,8 @@ const server = createServer((req, res) => {
   if (req.url === '/slow-asset') { slowAsset = res; return }
   if (req.url === '/slow-form') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    return res.end('<title>慢表单</title><button id="save" disabled>保存</button><img src="/slow-asset">' +
+    return res.end('<!doctype html><html style="scroll-behavior:smooth"><title>慢表单</title>' +
+      '<div style="height:300vh"></div><button id="save" disabled onclick="this.textContent=\'已保存\'">保存</button><img src="/slow-asset">' +
       '<script>window.addEventListener("load", () => document.querySelector("#save").disabled = false)</script>')
   }
   if (req.url === '/concurrent') {
@@ -285,25 +286,37 @@ async function checkSlowNavigation() {
   const tabId = (await tool('tabs', { action: 'new' })).activeTabId
   const timeout = assert.rejects(tool('open', { tabId, url: origin + '/slow-form' }), /navigation timed out after 15000ms/)
   await poll(() => slowAsset)
-  // One call arrives before the navigation deadline and another after it.
-  let completed = 0
-  const state = tool('state', {}).then(value => { completed++; return value })
-  const save = timeout.then(() => tool('eval', { tabId, expression: "document.querySelector('#save').disabled" }))
-    .then(value => { completed++; return value })
-  const checkOther = timeout.then(async () => {
+  // A script queued before the deadline must still wait for load. Inspections
+  // arriving after the timeout can see the committed document behind that script.
+  let scriptRan = false
+  const save = tool('eval', { tabId, expression: "document.querySelector('#save').disabled" })
+    .then(value => { scriptRan = true; return value })
+  const inspect = timeout.then(async () => {
+    const inspectTab = name => tool(name, { tabId }, AbortSignal.timeout(3000))
+    const state = await inspectTab('state')
+    assert.equal(state.title, '慢表单')
+    assert.equal(state.readyState, 'interactive')
+    assert.equal(readFileSync((await inspectTab('screenshot')).path).readUInt16BE(), 0xffd8)
+    const snapshot = await inspectTab('snapshot')
+    assert.match((await inspectTab('read')).text, /保存/)
     const otherState = await tool('state', { tabId: other.tabId }, AbortSignal.timeout(3000))
     assert.equal(otherState.title, '第二页', 'another tab must be usable before the slow form finishes')
-    assert.equal(completed, 0, 'same-tab tools must wait while the form is loading')
+    assert.equal(scriptRan, false)
+    return snapshot.elements.find(el => el.selector === '#save').ref
   }).finally(() => {
     slowAsset.writeHead(204)
     slowAsset.end()
   })
-  const [loaded, button] = await Promise.all([state, save, checkOther])
-  assert.equal(loaded.title, '慢表单')
-  assert.equal(loaded.readyState, 'complete')
+  const [button, ref] = await Promise.all([save, inspect])
   assert.equal(button.value, 'false')
   assert.equal((await tool('tabs', { action: 'list' })).activeTabId, tabId)
+  assert.equal((await tool('state', { tabId })).readyState, 'complete')
+  assert.equal((await tool('assert', { tabId, js: 'Promise.resolve(false)' })).pass, false)
+  assert.equal((await tool('assert', { tabId, js: 'Promise.reject(new Error("failed"))' })).pass, false)
+  await tool('click', { tabId, ref })
+  assert.equal((await tool('assert', { tabId, js: 'Promise.resolve(document.querySelector("#save").textContent === "已保存")' })).pass, true)
   await tool('close', {})
+  console.log('PASS: loading-page inspections, ordered writes, first click with smooth scrolling, async assertions')
 }
 
 async function checkFilePickersAndNames() {
