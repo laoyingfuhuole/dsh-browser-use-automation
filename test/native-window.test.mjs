@@ -149,7 +149,7 @@ test('Windows native startup uses minimized creation and shared reuse on Chrome 
     assert.equal(shared.directMinimize, true)
     assert.deepEqual(shared.minimizedViewport, { width: 1400, height: 900 })
     assert.equal(shared.idleMs, 10000)
-    assert.deepEqual(shared.options.args, [])
+    assert.deepEqual(shared.options.args, ['--enable-features=CDPScreenshotNewSurface'])
     assert.equal(launchSettings(config, { BROWSER_USE_NATIVE_IDLE_MS: '0' }, 'win32').idleMs, 0)
     for (const mode of ['conversation', 'isolated']) {
       assert.equal(launchSettings(config, { BROWSER_USE_SESSION_MODE: mode }, 'win32').idleMs, 0)

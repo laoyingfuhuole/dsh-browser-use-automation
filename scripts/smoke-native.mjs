@@ -24,7 +24,7 @@ const fixture = createServer((req, res) => {
   const loggedIn = (req.headers.cookie || '').includes('session=native-test')
   if (!loggedIn) res.setHeader('Set-Cookie', 'session=native-test; HttpOnly; SameSite=Lax; Path=/')
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
-  res.end('<!doctype html><title>' + (loggedIn ? 'Signed in' : 'Guest') +
+  res.end('<!doctype html><style>body{background:#1060e0}</style><title>' + (loggedIn ? 'Signed in' : 'Guest') +
     '</title><p>编号 716</p><input id="draft"><button onclick="out.textContent=draft.value">Preview</button><output id="out"></output>')
 })
 try {
@@ -73,8 +73,6 @@ try {
   await call('A', 'click', { ref: elements.find(el => el.kind === 'button').ref })
   assert.equal((await call('A', 'eval', { expression: 'out.textContent' }, 'eval')).value, 'draft-716')
   console.log('Native input and click passed')
-  const shot = await call('A', 'screenshot')
-  assert.equal(Buffer.from(shot.base64, 'base64').readUInt16BE(0), 0xffd8)
   const second = await open('B')
   assert.equal(second.pid, first.pid)
   assert.notEqual(first.owner.windowId, second.owner.windowId)
@@ -85,9 +83,22 @@ try {
   assert.equal(first.owner.context.pages().length, 0)
   await wait(500)
   const next = await open('C')
+  console.log('Native PID before and after idle', first.pid, next.pid)
   assert.equal(next.pid, first.pid, 'native idle process must be reused')
   assert.equal(next.snapshot.title, 'Signed in')
   assert.equal((await call('C', 'eval', { expression: 'draft.value' }, 'eval')).value, '')
+  const shot = await call('C', 'screenshot')
+  assert.equal(Buffer.from(shot.base64, 'base64').readUInt16BE(0), 0xffd8)
+  const pixel = await next.owner.active.page.evaluate(async data => {
+    const img = new Image()
+    img.src = 'data:image/jpeg;base64,' + data
+    await img.decode()
+    const ctx = document.createElement('canvas').getContext('2d')
+    ctx.drawImage(img, -Math.floor(img.width / 2), -Math.floor(img.height / 2))
+    return [...ctx.getImageData(0, 0, 1, 1).data]
+  }, shot.base64)
+  console.log('Native screenshot center pixel', pixel)
+  assert.ok(pixel[0] < 35 && pixel[1] > 75 && pixel[1] < 115 && pixel[2] > 200 && pixel[3] === 255)
   assert.equal((await call('C', 'review', { action: 'start' })).native, true)
   await assert.rejects(call('C', 'navigate', { url }), /review is pending/)
   console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')

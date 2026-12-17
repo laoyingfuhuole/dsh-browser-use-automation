@@ -34,7 +34,7 @@
     "src/page-actions.js": "f617b3daae3d871c012c04159835287cd43026369a241a61e8eef6c574014db5",
     "src/page-requests.js": "6b9d422d704bc5b70dd1b6675990ab0bee3c024668559701fea8822de63a7f47",
     "src/playwright-browser.js": "035fa9803b29458d41a74f466a1fba9e6fa759370b19912df3bd14c19062ce98",
-    "src/playwright-client.js": "5f6f6da56f9b4db0309250ec7e743fcd8a2a27a28dcbc7b2a859a15d31c7af64",
+    "src/playwright-client.js": "d958e2d5979bb3d35ed882c7a67db480cd4b321e570c2ac1508053a695df3394",
     "src/playwright-downloads.js": "a0b3657d270dbde5c83e37cdb31786f1e83864363410598b6ce18f7d34571f39",
     "src/playwright-page.js": "7d0c31d15a713e08ee5a0d30a693daf9b3e77ae5510600a902e8d589c0fc812e",
     "src/prompts.js": "c7ef95fa8deeb4c7c87026e4c287ba0fc404d6d6e18e30fb3ae74b5bf05d2414",
