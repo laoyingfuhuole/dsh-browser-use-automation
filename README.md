@@ -22,7 +22,19 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 | `BROWSER_USE_EXECUTABLE_PATH` | 指定非标准安装的浏览器可执行文件绝对路径。Windows 单独指定路径时沿用旧版实验分支的 `msedge` 资料目录。 |
 | `BROWSER_USE_SESSION_MODE` | `shared` 默认共享登录，`conversation` 按对话持久保存登录，`isolated` 每个对话使用临时资料，关闭或重置时清除。 |
 
-在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/<channel>/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。无界面运行时可通过截图查看某一刻的页面，没有 Dock 实时预览或人工接手入口。
+在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/<channel>/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。
+
+## 后台完成后交给人审核
+
+可以直接对模型说「把表格填好，先不要提交，留给我人工审核」。保持默认无界面模式即可。普通任务不启动审核服务，也不会自动打开审核页。
+
+1. 模型在提交前调用 `browser_use_review`，把本机链接发回当前对话。插件保留原标签页里的输入、滚动位置和登录状态，暂停该对话的自动操作。其他对话可继续工作。
+2. 在运行 DSH 的电脑上打开完整链接，先看只读实时画面。确认顶部显示的网站来源，点「接手操作」后可点击、滚动、输入、粘贴文字或亲自提交。操作直接作用于原网页。页面跳转后需重新接手，网页弹框和文件请求仍由 DSH 处理。
+3. 点「结束审核」撤销链接并保留页面。此操作本身不会提交表单，也不代表批准后续操作。要让模型继续工作，请告诉它下一步怎么做。模型需要重新获取页面快照。
+
+链接仅监听 `127.0.0.1`，自生成起 30 分钟有效。**请勿转发链接**，本机拿到完整链接的人可抢先使用。首次打开后链接即被兑换，可以刷新当前审核页。直接关掉审核页会保留暂停状态，可请模型取消审核并在 DSH 确认，或等到期后重新申请。关闭原标签、停用基础组件、退出或重载插件会结束审核。
+
+审核页只展示和操作指定标签页的网页内容，不提供原生浏览器地址栏或切换标签。网页自己的脚本、登录时效、倒计时和自动保存仍会继续。需要查看固定时刻的画面时，可另外要求截图。
 
 ## 模型如何使用
 
@@ -39,7 +51,7 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 | 组件 | 配置行 ID / 模块入口 | 内容 |
 | --- | --- | --- |
 | 后台浏览器核心 | `dsh-browser-use-automation` / 包根入口 | 提供浏览器实例、对话窗口、操作队列与请求处理，不直接注册工具 |
-| 基础网页操作 | `browser-use-basic` / `dsh-browser-use-automation/basic` | tabs、open、snapshot、click、hover、type、insert_text、scroll、key、screenshot、wait、assert、state、back、reload、close、reset |
+| 基础网页操作 | `browser-use-basic` / `dsh-browser-use-automation/basic` | tabs、review、open、snapshot、click、hover、type、insert_text、scroll、key、screenshot、wait、assert、state、back、reload、close、reset |
 | 正文读取 | `browser-use-read` / `dsh-browser-use-automation/read` | read，包括区域读取、预算和游标续读 |
 | 文件与 PDF 导出 | `browser-use-files` / `dsh-browser-use-automation/files` | downloads、upload、pdf；上传还需网页请求处理组件 |
 | 网页请求处理 | `browser-use-requests` / `dsh-browser-use-automation/requests` | requests、respond；通过 DSH 主对话逐次审核 |
@@ -52,6 +64,7 @@ DSH 0.3 的 Native 模式直接列出浏览器工具，PTC 模式通过 `run_cod
 | 工具 | 用途 |
 | --- | --- |
 | `browser_use_tabs` | 用 `list` 查看标签 ID、标题、地址和当前页，用 `new` 新建空白页，用 `select` 或 `close` 操作指定标签 |
+| `browser_use_review` | 按需交出一个已有的无界面网页，默认 `start` 可指定 `tabId`，`cancel` 经 DSH 确认后撤销审核 |
 | `browser_use_open` | 打开 http(s) URL 并返回快照 |
 | `browser_use_snapshot` | 返回编号的可交互元素，可限定区域、数量及 selector 展示 |
 | `browser_use_click` | 按快照 ref 执行真实鼠标点击 |
@@ -95,7 +108,7 @@ npm run smoke:playwright
 
 本地冒烟测试使用临时资料和本机 HTTP 页面。macOS 可运行 `swift scripts/check-playwright-focus.swift` 同时监测前台激活。两个脚本都支持传入已安装插件的目录，验证实际交付的包。脚本需要宿主的 DSH peer 依赖。
 
-修改发布文件后执行 `npm run prepare:release`，将完整性清单随代码提交。CI 只打包一次，随后在 macOS Chrome、Windows Chrome 和 Windows Edge 安装同一个 tarball，验证全部 24 个工具。Windows 实机验收时请用此包检查共享登录、双窗口并行输入、下载归属和后台焦点。
+修改发布文件后执行 `npm run prepare:release`，将完整性清单随代码提交。CI 只打包一次，随后在 macOS Chrome、Windows Chrome 和 Windows Edge 安装同一个 tarball，验证全部 25 个工具。Windows 实机验收时请用此包检查共享登录、双窗口并行输入、下载归属和后台焦点。
 
 发布正式版时，先将代码、版本号和完整性清单合并至 `main`，再打与版本号对应的 `vX.Y.Z` 标签。下载通过标签 CI 的 `tested-npm-tarball`。用同一个 `.tgz` 创建 GitHub Release 附件并执行 `npm publish <文件.tgz> --tag latest`。发布后检查 npm 的 `latest`、比较两份公开安装包的 SHA-256，再从原 dshmarket 条目验证升级。可用 `gh attestation verify <文件.tgz> --repo laoyingfuhuole/dsh-browser-use-automation` 核验标签构建来源。
 

@@ -6,6 +6,8 @@ export const corePrompt = [
   'Cancellation cannot undo effects. Inspect state before continuing. Never automatically repeat a mutation, close or reset.',
 ].join(' ')
 
+export const reviewPrompt = 'Only when asked for manual review or handoff, stop before submission, call browser_use_review on the final tab, give only the requesting user the exact private local link and stop. Never visit it. After the person finishes, get a fresh snapshot before continuing. Review ending does not authorize submission.'
+
 export const componentPrompts = {
   basic: [
     'Use browser_use_tabs to list/new/select/close tabs. Page tools accept an optional tabId. Pass it for multi-step workflows. A popup may select a new tab.',

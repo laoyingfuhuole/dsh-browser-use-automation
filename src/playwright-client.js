@@ -6,6 +6,7 @@ import { BrowserHost } from './playwright-browser.js'
 import { DownloadStore } from './playwright-downloads.js'
 import { createPage, untilAborted } from './playwright-page.js'
 import { inputErrorMessage } from './page-actions.js'
+import { startReview } from './review.js'
 
 function absolute(name, value) {
   if (!isAbsolute(value)) throw new Error(name + ' must be an absolute path')
@@ -47,6 +48,7 @@ class Conversation {
     this.tabs = new Map()
     this.pages = new Map()
     this.lifetime = new AbortController()
+    this.lifetime.signal.addEventListener('abort', () => this.review?.close(), { once: true })
     this.tabQueue = Promise.resolve()
     this.tabTargets = new Map()
     this.backgroundPopups = new Set()
@@ -77,6 +79,7 @@ class Conversation {
   }
 
   remove(tab) {
+    if (this.review?.info.tabId === tab.id) this.review.close()
     this.host.owners.delete(tab.page)
     this.pages.delete(tab.page)
     this.tabs.delete(tab.id)
@@ -193,10 +196,37 @@ class Conversation {
   enqueue(signal, perform) {
     const task = this.tabQueue.then(() => {
       signal.throwIfAborted()
+      this.assertAutomatable()
       return perform()
     })
     this.tabQueue = task.catch(() => {})
     return untilAborted(task, signal)
+  }
+
+  assertAutomatable() {
+    if (this.review) throw new Error('Human review is pending. Wait for the reviewer to finish. Do not retry or close the browser.')
+  }
+
+  async handoff(tabId, signal) {
+    if (!this.client.settings.options.headless) throw new Error('Use the existing visible browser window for review.')
+    return this.enqueue(signal, async () => {
+      const tab = this.target(tabId)
+      await tab.ready
+      tab.ui.assertUnblocked()
+      if (!/^https?:/i.test(tab.page.url())) throw new Error('Review requires an existing http(s) page.')
+      if ([...this.tabs.values()].some(t => t.busy)) throw new Error('Wait for pending page operations to finish before review.')
+      await this.activate(tab, await this.syncNativeSelection(), signal)
+      const review = await startReview(tab, signal, () => {
+        this.review = undefined
+        tab.invalidateRefs()
+      })
+      this.review = review
+      if (signal.aborted || this.tabs.get(tab.id) !== tab || !this.client.groups.has('basic')) {
+        review.close()
+        throw new Error('Review cancelled or tab closed')
+      }
+      return review.info
+    })
   }
 
   async runPage(op, args, signal, job) {
@@ -299,6 +329,7 @@ export class PlaywrightClient {
   configureComponents(groups) {
     this.groups = new Set(groups)
     for (const conversation of this.conversations.values()) {
+      if (!this.groups.has('basic')) conversation.review?.close()
       for (const tab of conversation.tabs.values()) tab.ui.setEnabled(this.capabilities())
     }
     if (!this.groups.has('files')) for (const host of this.hosts.values()) host.downloads?.cancel()
@@ -337,6 +368,20 @@ export class PlaywrightClient {
     }
     let conversation = this.conversations.get(id)
     const first = !conversation
+    if (op === 'review') {
+      if (first) throw new Error('No existing browser tab to review')
+      if (action === 'start') {
+        await untilAborted(conversation.ready, signal)
+        return conversation.handoff(tabId, AbortSignal.any([signal, conversation.lifetime.signal]))
+      }
+      const current = conversation.review
+      if (!current) throw new Error('No pending browser review')
+      if (action === 'pending') return { id: current.id }
+      if (action !== 'cancel' || args.id !== current.id) throw new Error('Stale browser review')
+      current.close()
+      return { cancelled: true }
+    }
+    if (!['requests', 'respond', 'prepareUpload', 'upload'].includes(op)) conversation?.assertAutomatable()
     if (op === 'close' || op === 'reset') {
       if (conversation) await this.close(conversation)
       return op === 'reset' ? { reset: true } : { closed: true }

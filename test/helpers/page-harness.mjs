@@ -57,5 +57,5 @@ export function pageHarness() {
   const conversation = { tabs: new Map(), host: { trackFrames() {} } }
   const client = { downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } } }
   const tab = createPage(page, conversation, client)
-  return { ...dom, page, frame, commands, run: (op, args = {}) => tab.run(op, args, new AbortController().signal) }
+  return { ...dom, page, frame, commands, conversation, tab, run: (op, args = {}) => tab.run(op, args, new AbortController().signal) }
 }

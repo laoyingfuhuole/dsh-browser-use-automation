@@ -39,18 +39,23 @@ try {
   const name = 'browser_use_tabs'
   const args = { action: 'list' }
   if (!scoped) {
-    assert.equal(ctx.tools.schemas().length, 24)
+    assert.equal(ctx.tools.schemas().length, 25)
     assert.deepEqual(await ctx.tools.get(name).execute(args, { agent, signal }), expected)
     console.log('PASS: legacy DSH registration and cold tab query')
   } else {
     const scope = createScope(ctx, agent)
     const tools = scope.ctx.get('tools')
-    assert.equal(ctx.tools.getAll(agent).length, 24)
+    assert.equal(ctx.tools.getAll(agent).length, 25)
     const batch = await ctx.tools.execute({
       agent, signal, calls: [{ id: 'tabs', type: 'tool-call', name, arguments: JSON.stringify(args) }],
     })
     assert.deepEqual(batch.results[0].result.value, expected)
     assert.match(await guidance(), /browser_use_eval/)
+    assert.match(await guidance(), /browser_use_review/)
+    const hideReview = tools.restrict({ allow: ctx.tools.getAll(agent).map(t => t.name).filter(name => name !== 'browser_use_review') })
+    assert.doesNotMatch(await guidance(), /browser_use_review/)
+    assert.match(await guidance(), /browser_use_tabs/)
+    hideReview()
     const restore = tools.restrict({ allow: [] })
     assert.equal(ctx.tools.getAll(agent).length, 0)
     assert.equal(await guidance(), '')
@@ -68,10 +73,10 @@ try {
     })
     tools.setRoot(ptc)
     assert.deepEqual(ctx.tools.getAll(agent).map(tool => tool.name), ['run_code'])
-    assert.equal(ptc.bindings(agent).length, 24)
+    assert.equal(ptc.bindings(agent).length, 25)
     assert.match(await guidance(), /browser_use_eval/)
     await advanced.dispose()
-    assert.equal(ptc.bindings(agent).length, 23)
+    assert.equal(ptc.bindings(agent).length, 24)
     assert.doesNotMatch(await guidance(), /browser_use_eval/)
     assert.match(await guidance(), /browser_use_read/)
     await scope.dispose()

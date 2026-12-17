@@ -1,5 +1,5 @@
 import { registerTools } from './tools.js'
-import { componentPrompts, corePrompt } from './prompts.js'
+import { componentPrompts, corePrompt, reviewPrompt } from './prompts.js'
 import groups from './components.json' with { type: 'json' }
 
 // All registrations share one section. DSH supplies the allowed binding names
@@ -11,8 +11,9 @@ const browserGuidance = {
     const names = new Set(available)
     const sections = [corePrompt]
     for (const [group, definition] of Object.entries(groups)) {
-      if (definition.tools.every(name => names.has(name))) sections.push(componentPrompts[group])
+      if (definition.tools.every(name => name === 'browser_use_review' || names.has(name))) sections.push(componentPrompts[group])
     }
+    if (names.has('browser_use_review')) sections.push(reviewPrompt)
     return sections.join('\n')
   },
 }
@@ -41,7 +42,8 @@ export function mountComponent(ctx, group) {
       approvalSignal: () => core.leases.get('requests')?.signal,
     })
     if (!scoped) {
-      removePrompt = ctx.systemPrompt.section({ name: `tool:browser-use-${group}`, order: 151, text: componentPrompts[group] })
+      const text = group === 'basic' ? componentPrompts.basic + ' ' + reviewPrompt : componentPrompts[group]
+      removePrompt = ctx.systemPrompt.section({ name: `tool:browser-use-${group}`, order: 151, text })
     }
   } catch (error) {
     cleanup()

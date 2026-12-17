@@ -54,7 +54,7 @@ async function fixture(t, { failAt, ask } = {}) {
 test('all tools register once with executable schemas and renderers', async t => {
   const h = await fixture(t)
   h.register()
-  assert.equal(h.definitions.size, 24)
+  assert.equal(h.definitions.size, 25)
   for (const definition of h.definitions.values()) {
     assert.equal(typeof definition.execute, 'function')
     assert.equal(typeof definition.output.render, 'function')
@@ -76,6 +76,23 @@ test('tools trust exec.agent.id, forward cancellation and reject missing identit
     await assert.rejects(open.execute({ url: 'https://example.test/' }, exec), /exec.agent.id/)
   }
   assert.equal(h.calls.length, 1)
+})
+
+test('review links are scoped to the trusted conversation and cancellation requires an explicit answer', async t => {
+  const h = await fixture(t)
+  h.register()
+  const tool = h.definitions.get('browser_use_review')
+  h.client.result = { tabId: 'selected', url: 'http://127.0.0.1:1234/#secret', expiresAt: Date.now() + 1000 }
+  const result = await tool.execute({ conversationId: 'X', tabId: 'selected' }, h.exec)
+  assertOutput(tool.output.schema, result)
+  assert.equal(h.calls[0].payload.conversationId, 'trusted-chat')
+  assert.equal(h.calls[0].payload.action, 'start')
+  assert.equal(h.calls[0].payload.tabId, 'selected')
+  assert.ok(tool.output.render({}, result)[0].text.includes(result.url))
+  await assert.rejects(tool.execute({ action: 'cancel', confirm: true }, h.exec), /userQuestions/)
+  await assert.rejects(tool.execute({ action: 'pending' }, h.exec), /action=start/)
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.calls[1].payload.action, 'pending')
 })
 
 test('read forwards its scope and budget, renders text and exposes truncation and coverage limits', async t => {

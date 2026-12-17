@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createPageActions } from './page-actions.js'
 import { createPageRequests } from './page-requests.js'
+import { reviewInput } from './review.js'
 
 const loadingInspections = new Set(['state', 'screenshot', 'snapshot', 'read'])
 
@@ -266,6 +267,28 @@ export function createPage(page, conversation, client) {
       case 'read': return actions.readText(args)
       case 'state': return actions.pageState()
       case 'screenshot': return actions.screenshot()
+      case 'reviewFrame':
+      case 'reviewInput': {
+        const revision = version
+        const guard = () => {
+          assertOperation()
+          if (conversation.active !== tab || revision !== version || !/^https?:/i.test(page.url())) {
+            throw new Error('Review page changed')
+          }
+        }
+        guard()
+        if (op === 'reviewFrame') {
+          await actions.clearCursor()
+          const { base64 } = await actions.screenshot()
+          guard()
+          return { base64, revision, origin: new URL(page.url()).origin }
+        }
+        if (args.revision !== revision) throw new Error('Stale review frame')
+        await assertInputTab()
+        guard()
+        await reviewInput(page, args, guard)
+        return {}
+      }
       case 'eval': return actions.evaluateResult(args.expression)
       case 'pdf': return ui.pdf()
       default: throw new Error('unknown browser operation: ' + op)
@@ -285,6 +308,8 @@ export function createPage(page, conversation, client) {
       if (result.exceptionDetails) throw new Error('Chrome could not open a tab in the conversation window')
     },
     id, page, ready, ui,
+    get busy() { return Boolean(active || deferred || navigation) },
+    invalidateRefs: () => actions.invalidate(),
     interruptInput() {
       if (active?.op === 'type') {
         active.interrupt.abort(new Error('Selected tab changed during input. Inspect the field before continuing.'))

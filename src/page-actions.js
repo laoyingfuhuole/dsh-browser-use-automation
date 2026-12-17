@@ -114,18 +114,26 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   }
 
   const CURSOR_ID = '__dsh_browser_use_automation_cursor__'
+  let cursorShown = false
+  async function clearCursor() {
+    if (!cursorShown) return
+    cursorShown = false
+    await evaluate(`document.querySelector('#${CURSOR_ID}[data-dsh-cursor]')?.remove()`, { userGesture: false }).catch(() => {})
+  }
 
   // 光标和点击波纹只是页面内的视觉标记，不移动系统指针，也不激活原生窗口。
   // 模板插值发生在主进程；JSON.stringify 把字符串编码成带引号、转义的
   // JavaScript 数据字面量，再嵌入脚本文本。不能把 label/selector 等字符串
   // 直接拼作源码，否则引号、反斜杠或换行会改变脚本含义；它不是 HTML 转义。
   async function showCursor(x, y, label) {
+    cursorShown = true
     await evaluate(`(() => {
       const id = ${JSON.stringify(CURSOR_ID)}
       let host = document.getElementById(id)
       if (host === null) {
         host = document.createElement('div')
         host.id = id
+        host.setAttribute('data-dsh-cursor', '')
         host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;'
         ;(document.documentElement || document.body).appendChild(host)
       }
@@ -592,7 +600,7 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
     }
   }
 
-  return { invalidate: () => refs.clear(), evaluateResult, insertText, snapshot, click, hover, type, scroll, pressKeyChord, screenshot, waitFor, pageState, readText }
+  return { invalidate: () => refs.clear(), evaluateResult, insertText, snapshot, click, hover, type, scroll, pressKeyChord, screenshot, clearCursor, waitFor, pageState, readText }
 }
 
 export function inputErrorMessage(error, progress) {

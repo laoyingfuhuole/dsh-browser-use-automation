@@ -83,6 +83,67 @@ async function poll(check) {
   }
   throw new Error('fixture condition timed out')
 }
+async function checkReview() {
+  const tool = (op, args = {}) => call(op, args, 'review')
+  await assert.rejects(tool('review'), /No existing/)
+  if (!core.client.settings.options.headless) return
+  const { tabId, elements } = await tool('open', { url: origin })
+  const owner = core.client.conversations.get('review')
+  const original = owner.target(tabId).page
+  const input = elements.find(el => el.selector === '#message')
+  const save = elements.find(el => el.selector === '#commit')
+  await tool('type', { ref: input.ref, text: '未提交', mode: 'fast' })
+  await tool('tabs', { action: 'new' })
+  const { url } = await tool('review', { tabId })
+  assert.equal(original, owner.active.page)
+  assert.equal(await original.inputValue('#message'), '未提交')
+  await assert.rejects(tool('eval', { expression: 'message.value = 0' }), /review is pending/)
+  await assert.rejects(tool('close'), /review is pending/)
+  await assert.rejects(tool('tabs', { action: 'new' }), /review is pending/)
+  assert.ok((await call('state')).title)
+  // A separate, headless viewer exercises the real user-facing HTML and input routing.
+  const context = await owner.context.browser().newContext({ viewport: { width: 1000, height: 760 } })
+  try {
+    const viewer = await context.newPage()
+    viewer.setDefaultTimeout(6000)
+    viewer.on('pageerror', error => console.error('review UI:', error.message))
+    await viewer.goto(url)
+    const image = viewer.locator('#page')
+    await image.waitFor()
+    assert.equal(await original.locator('[data-dsh-cursor]').count(), 0)
+    assert.equal(viewer.url(), new URL(url).origin + '/')
+    assert.equal(await viewer.textContent('#site'), origin)
+    await viewer.reload()
+    await image.waitFor()
+    const click = async el => {
+      const box = await image.boundingBox()
+      const size = original.viewportSize()
+      await viewer.mouse.click(box.x + el.x * box.width / size.width, box.y + el.y * box.height / size.height)
+    }
+    await click(save)
+    await viewer.click('#control')
+    await viewer.waitForSelector('body.active')
+    assert.equal(await original.textContent('#out'), '')
+    await click(input)
+    await viewer.keyboard.press('ControlOrMeta+a')
+    await viewer.keyboard.insertText('人工修改')
+    await poll(async () => await original.inputValue('#message') === '人工修改')
+    await click(save)
+    await poll(async () => await original.textContent('#out') === '人工修改')
+    await original.evaluate(() => history.pushState({}, '', '#submitted'))
+    await viewer.waitForSelector('body:not(.active)')
+    assert.equal(await viewer.textContent('#control'), '接手操作')
+    await viewer.click('#finish')
+    await viewer.waitForFunction(() => document.querySelector('#status').textContent.includes('已结束'))
+    assert.equal((await tool('eval', { expression: 'message.value' })).value, '人工修改')
+    await assert.rejects(tool('click', { ref: save.ref }), /ref/i)
+    await tool('review')
+    assert.equal((await tool('review', { action: 'cancel' })).cancelled, true)
+    await tool('close')
+  } finally { await context.close() }
+  console.log('PASS: original draft, private viewer reload, preview, human editing and submission, release and cancellation')
+}
+
 async function checkBeforeUnload() {
   const tool = (name, args = {}, signal) => call(name, args, 'leave-form', signal)
   await tool('open', { url: origin + '/next' })
@@ -400,7 +461,7 @@ try {
     const state = join(directory, 'playwright', expectedChannel, 'shared', 'Local State')
     assert.ok(JSON.parse(readFileSync(state, 'utf8')).profile, 'expected a saved ' + expectedChannel + ' profile')
   }
-  assert.equal(registry.size, 24)
+  assert.equal(registry.size, 25)
   assert.deepEqual((await call('tabs', { action: 'list' })).tabs, [])
   const start = performance.now()
   const snapshot = await call('open', { url: origin })
@@ -582,6 +643,7 @@ try {
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
   await core.client.conversations.get('A').context.browser().close()
   assert.equal((await call('open', { url: origin })).title, snapshot.title)
+  await checkReview()
   await checkBeforeUnload()
   await checkSharedWindows()
   await checkPrivateProfiles()
@@ -589,9 +651,9 @@ try {
   await checkFrameInputs()
   await checkFilePickersAndNames()
   await checkSlowNavigation()
-  assert.equal(covered.size, 24)
+  assert.equal(covered.size, 25)
   console.log('PASS: beforeunload stay/leave, cancelled script across tabs, native selection after close, frame-scoped upload, closed-shadow editor, partial fast input, initial print')
-  console.log('PASS: all 24 browser tools, A/B/A native tab selection, serialized page actions, navigation timeout ordering across tabs, interrupted input, background popup routing, dialogs, files and session isolation')
+  console.log('PASS: all 25 browser tools, A/B/A native tab selection, serialized page actions, navigation timeout ordering across tabs, interrupted input, background popup routing, dialogs, files and session isolation')
 } finally {
   for (const response of heldDownloads) response.end()
   await core?.dispose()
