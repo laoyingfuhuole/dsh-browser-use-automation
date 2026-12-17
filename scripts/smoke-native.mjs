@@ -112,6 +112,8 @@ try {
   }, shot.base64)
   console.log('Native screenshot center pixel', pixel)
   assert.ok(pixel[0] < 35 && pixel[1] > 75 && pixel[1] < 115 && pixel[2] > 200 && pixel[3] === 255)
+  const repeat = await call('C', 'screenshot')
+  assert.equal(Buffer.from(repeat.base64, 'base64').readUInt16BE(0), 0xffd8)
   assert.equal((await call('C', 'review', { action: 'start' })).native, true)
   await assert.rejects(call('C', 'navigate', { url }), /review is pending/)
   console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')

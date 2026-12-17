@@ -149,7 +149,7 @@ test('Windows native startup uses minimized creation and shared reuse on Chrome 
     assert.equal(shared.directMinimize, true)
     assert.deepEqual(shared.minimizedViewport, { width: 1400, height: 900 })
     assert.equal(shared.idleMs, 10000)
-    assert.deepEqual(shared.options.args, ['--enable-features=CDPScreenshotNewSurface'])
+    assert.deepEqual(shared.options.args, [])
     assert.equal(launchSettings(config, { BROWSER_USE_NATIVE_IDLE_MS: '0' }, 'win32').idleMs, 0)
     for (const mode of ['conversation', 'isolated']) {
       assert.equal(launchSettings(config, { BROWSER_USE_SESSION_MODE: mode }, 'win32').idleMs, 0)
@@ -198,6 +198,28 @@ test('Windows provides a usable renderer only for collapsed minimized tabs and r
   assert.equal(owner.viewportOverrides, undefined)
   await assert.rejects(native.prepareViewport(owner, tab, session, size), /manual use/)
   assert.equal(calls.length, 3)
+})
+
+test('native capture rejects incomplete or oversized images and detaches diagnostics without touching a website', async () => {
+  const full = { layerId: 'a', drawsContent: true, width: 1200, height: 800 }
+  for (const layers of [[], [full, { ...full, layerId: 'b' }], [{ ...full, width: 100 }], [{ ...full, transform: [2] }], [{ ...full, width: 12000 }]]) {
+    const cdp = new EventEmitter()
+    let detached = false
+    cdp.detach = async () => { detached = true }
+    cdp.send = async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame' } } }
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
+      if (method === 'LayerTree.enable') cdp.emit('LayerTree.layerTreeDidChange', { layers })
+      if (method === 'Runtime.evaluate') return { result: { value: 1 } }
+      if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: {
+        clientWidth: layers[0]?.width === 12000 ? 12000 : 1200, clientHeight: 800, scale: 1,
+      } }
+      assert.ok(/^(DOM|Overlay)\.|^LayerTree\.enable$/.test(method), method)
+    }
+    const page = { frames: () => [{}], context: () => ({ newCDPSession: async () => cdp }) }
+    await assert.rejects(new NativeWindows({}).captureViewport({ page }, signal), /Cannot verify/)
+    assert.equal(detached, true)
+  }
 })
 
 function windowFixture({ focused = false, actualId = 7 } = {}) {

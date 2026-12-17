@@ -270,7 +270,22 @@ export function createPage(page, conversation, client) {
       case 'wait': return actions.waitFor(args)
       case 'read': return actions.readText(args)
       case 'state': return actions.pageState()
-      case 'screenshot': return actions.screenshot()
+      case 'screenshot': {
+        if (!client.settings.minimizedViewport) return actions.screenshot()
+        // A Windows compositor can withhold a frame indefinitely while minimized.
+        // Release the operation queue even if the browser never replies.
+        const job = active
+        const timer = setTimeout(() => job.interrupt.abort(new Error(
+          'Windows did not render the minimized browser screenshot. Use browser_use_snapshot or browser_use_read for this page. For screenshots use headless mode.',
+        )), 3000)
+        try {
+          const capture = conversation.viewportOverrides?.pending.has(tab)
+            ? conversation.host.native.captureViewport(tab, job.signal)
+            : actions.screenshot()
+          return await untilAborted(capture, job.signal)
+        }
+        finally { clearTimeout(timer) }
+      }
       case 'reviewFrame':
       case 'reviewInput': {
         const revision = version

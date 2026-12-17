@@ -51,11 +51,7 @@ export function launchSettings(config = {}, env = process.env, platform = proces
       ...(executablePath ? { executablePath } : {}), headless, chromiumSandbox: true,
       viewport: headless ? { width, height } : null,
       // Explicit geometry can override the browser's initial minimized state.
-      args: directMinimize
-        // A minimized Windows compositor may never present the frame a legacy
-        // capture waits for. Request a new surface for each CDP screenshot.
-        ? platform === 'win32' ? ['--enable-features=CDPScreenshotNewSurface'] : []
-        : ['--window-size=' + width + ',' + height],
+      args: directMinimize ? [] : ['--window-size=' + width + ',' + height],
       acceptDownloads: false, permissions: [], timeout: 25_000,
     },
   }

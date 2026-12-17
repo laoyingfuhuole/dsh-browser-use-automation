@@ -145,7 +145,7 @@ test('cancelled waits return immediately while the underlying operation settles'
   operation.reject(new Error('backend disconnected'))
 })
 
-function pendingNavigation() {
+function pendingNavigation(settings = {}) {
   const started = Promise.withResolvers()
   const load = Promise.withResolvers()
   function navigate(options) { started.resolve(options); return load.promise }
@@ -158,11 +158,35 @@ function pendingNavigation() {
     context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
     goto: (_url, options) => navigate(options), reload: navigate, goBack: navigate,
   })
-  const tab = createPage(page, { remove() {}, host: { trackFrames() {} } }, {
-    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true } },
+  const tab = createPage(page, { remove() {}, host: { trackFrames() {}, native: { prepareViewport() {} } } }, {
+    downloads: {}, capabilities: () => ({}), settings: { options: { headless: true }, ...settings },
   })
   return { tab, page, cdp, started: started.promise, load }
 }
+
+test('a stalled minimized Windows screenshot releases the page queue without activating the window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { tab, cdp } = pendingNavigation({ native: true, minimizedViewport: { width: 1400, height: 900 } })
+  await tab.ready
+  const signal = new AbortController().signal
+  const started = Promise.withResolvers()
+  const frame = Promise.withResolvers()
+  cdp.send = async method => {
+    assert.equal(method, 'Page.captureScreenshot')
+    started.resolve()
+    return frame.promise
+  }
+  const timeout = assert.rejects(tab.run('screenshot', {}, signal), /browser_use_snapshot/)
+  await started.promise
+  t.mock.timers.tick(3000)
+  await timeout
+  cdp.send = async method => {
+    assert.equal(method, 'Runtime.evaluate')
+    return { result: { value: 'ok' } }
+  }
+  assert.equal((await tab.run('eval', { expression: '"ok"' }, signal)).value, 'ok')
+  frame.resolve({ data: 'late frame' })
+})
 
 for (const [op, timeoutMs] of [['navigate', 15000], ['reload', 10000], ['back', 10000]]) {
   test(op + ' reports its deadline while queued work waits for the actual navigation', async t => {

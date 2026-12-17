@@ -88,6 +88,78 @@ export class NativeWindows {
     if (this.id) await this.host.session.send('Extensions.uninstall', { id: this.id }).catch(() => {})
   }
 
+  // A never-restored Windows window has no presented surface. Replay only a
+  // complete viewport layer. Never guess at compositing, clipping or z-order.
+  async captureViewport(tab, signal) {
+    const { page } = tab
+    const session = await page.context().newCDPSession(page)
+    const detach = () => session.detach().catch(() => {})
+    signal.addEventListener('abort', detach, { once: true })
+    const unavailable = 'Cannot verify a complete minimized Windows screenshot. Use browser_use_snapshot or browser_use_read, or choose headless mode for screenshots.'
+    try {
+      signal.throwIfAborted()
+      const { frameTree } = await session.send('Page.getFrameTree')
+      if (frameTree.childFrames?.length || page.frames().length !== 1) throw new Error(unavailable)
+      const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+        frameId: frameTree.frame.id, worldName: 'dsh-capture',
+      })
+      let layers
+      session.on('LayerTree.layerTreeDidChange', event => { layers = event.layers })
+      await session.send('LayerTree.enable')
+      // A static page need not emit a tree on enable. Trigger a compositor
+      // update, disabling paint diagnostics before sampling the actual layer.
+      await session.send('DOM.enable')
+      await session.send('Overlay.enable')
+      await session.send('Overlay.setShowPaintRects', { result: true })
+      await session.send('Overlay.setShowPaintRects', { result: false })
+      await session.send('Overlay.disable')
+      const { result } = await session.send('Runtime.evaluate', {
+        contextId: executionContextId, awaitPromise: true, returnByValue: true,
+        expression: 'new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(devicePixelRatio))))',
+      })
+      const { cssVisualViewport: view } = await session.send('Page.getLayoutMetrics')
+      const content = layers?.filter(l => l.drawsContent && l.width && l.height)
+      const layer = content?.[0]
+      if (content?.length !== 1 || layer.transform || layer.offsetX || layer.offsetY ||
+          view.pageX || view.pageY || view.scale !== 1 ||
+          layer.width !== Math.round(view.clientWidth * result.value) ||
+          layer.height !== Math.round(view.clientHeight * result.value) ||
+          layer.width * layer.height > 8_000_000) throw new Error(unavailable)
+      const snapshot = await session.send('LayerTree.makeSnapshot', { layerId: layer.layerId })
+      let image
+      try { image = await session.send('LayerTree.replaySnapshot', snapshot) }
+      finally { await session.send('LayerTree.releaseSnapshot', snapshot).catch(() => {}) }
+      if (!image.dataURL.startsWith('data:image/png;base64,') || page.frames().length !== 1) throw new Error(unavailable)
+      const worker = await this.worker()
+      signal.throwIfAborted()
+      // Decode in our own extension worker. No pixels enter the website's JS.
+      const base64 = await worker.evaluate(async ({ data, width, height }) => {
+        const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0))
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+        const canvas = new OffscreenCanvas(width, height)
+        try {
+          if (bitmap.width !== width || bitmap.height !== height) throw new Error('Unexpected native snapshot dimensions')
+          const ctx = canvas.getContext('2d')
+          ctx.fillStyle = 'white'
+          ctx.fillRect(0, 0, width, height)
+          ctx.drawImage(bitmap, 0, 0)
+        } finally { bitmap.close() }
+        const jpeg = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })
+        if (jpeg.type !== 'image/jpeg') throw new Error('JPEG encoder unavailable')
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(reader.result.split(',')[1])
+          reader.onerror = () => reject(reader.error)
+          reader.readAsDataURL(jpeg)
+        })
+      }, { data: image.dataURL.slice(22), width: layer.width, height: layer.height })
+      return { base64, mime: 'image/jpeg' }
+    } finally {
+      signal.removeEventListener('abort', detach)
+      await detach()
+    }
+  }
+
   // On Windows a window created minimized can have no usable content area until
   // its first restore. Size just the renderer, never the desktop window.
   async prepareViewport(owner, tab, session, size) {
