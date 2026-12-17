@@ -46,6 +46,7 @@ export function launchSettings(config = {}, env = process.env, platform = proces
     mode,
     native: windowMode === 'native',
     directMinimize, idleMs,
+    minimizedViewport: directMinimize && platform === 'win32' ? { width, height } : undefined,
     options: {
       ...(executablePath ? { executablePath } : {}), headless, chromiumSandbox: true,
       viewport: headless ? { width, height } : null,

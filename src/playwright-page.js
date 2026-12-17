@@ -62,6 +62,7 @@ export function createPage(page, conversation, client) {
   let deferred
   let session
   let actions
+  let checkViewport = client.settings.minimizedViewport
   const assertLive = () => lifetime.signal.throwIfAborted()
   const assertOperation = () => { assertLive(); active?.signal.throwIfAborted() }
   const send = (method, params) => session.send(method, params)
@@ -344,6 +345,11 @@ export function createPage(page, conversation, client) {
         if (navigation && !canInspectLoadingPage(op)) await navigation.settled
         signal.throwIfAborted()
         ui.assertUnblocked()
+        if (checkViewport) {
+          await conversation.host.native.prepareViewport(conversation, tab, session, checkViewport)
+          checkViewport = undefined
+          signal.throwIfAborted()
+        }
         if (navigation && navigation.version === version) {
           throw new Error('Navigation has not committed a new document yet. Check the tab again shortly.')
         }

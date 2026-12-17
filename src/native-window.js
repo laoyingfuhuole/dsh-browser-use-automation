@@ -88,6 +88,53 @@ export class NativeWindows {
     if (this.id) await this.host.session.send('Extensions.uninstall', { id: this.id }).catch(() => {})
   }
 
+  // On Windows a window created minimized can have no usable content area until
+  // its first restore. Size just the renderer, never the desktop window.
+  async prepareViewport(owner, tab, session, size) {
+    const { cssVisualViewport: view } = await session.send('Page.getLayoutMetrics')
+    if (view.clientWidth >= 200 && view.clientHeight >= 120) return
+    await ensureMinimized(owner, tab)
+    await session.send('Emulation.setDeviceMetricsOverride', {
+      ...size, deviceScaleFactor: 0, mobile: false,
+    })
+    // One watcher per affected window, retired on first restore or last close.
+    if (!owner.viewportOverrides) {
+      const pending = new Map()
+      let checking = false
+      const timer = setInterval(async () => {
+        if (checking) return
+        checking = true
+        try {
+          const { bounds } = await owner.browserSession.send('Browser.getWindowBounds', { windowId: owner.windowId })
+          if (bounds.windowState === 'minimized') return
+          await Promise.all([...pending].map(async ([page, cdp]) => {
+            await cdp.send('Emulation.clearDeviceMetricsOverride')
+            page.invalidateRefs()
+            pending.delete(page)
+          }))
+          if (!pending.size) stop()
+        } catch { /* A closing tab removes its own entry. Retry any remaining pages. */ }
+        finally { checking = false }
+      }, 300)
+      timer.unref()
+      function stop() {
+        clearInterval(timer)
+        owner.lifetime.signal.removeEventListener('abort', stop)
+        if (owner.viewportOverrides?.pending === pending) owner.viewportOverrides = undefined
+      }
+      owner.viewportOverrides = { pending, stop }
+      owner.lifetime.signal.addEventListener('abort', stop, { once: true })
+    }
+    const { pending, stop } = owner.viewportOverrides
+    pending.set(tab, session)
+    const remove = () => {
+      pending.delete(tab)
+      if (!pending.size) stop()
+    }
+    if (tab.page.isClosed() || owner.lifetime.signal.aborted) remove()
+    else tab.page.once('close', remove)
+  }
+
   async createMinimizedWindow() {
     const worker = await this.worker()
     const url = 'about:blank#' + randomUUID()

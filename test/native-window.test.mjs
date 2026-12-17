@@ -123,6 +123,7 @@ test('Mac Chrome requests no window size only for native startup; grace only app
   const env = { BROWSER_USE_WINDOW_MODE: 'native' }
   const mac = launchSettings({}, env, 'darwin')
   assert.equal(mac.directMinimize, true)
+  assert.equal(mac.minimizedViewport, undefined)
   assert.deepEqual(mac.options.args, [])
   assert.equal(mac.idleMs, 10000)
   assert.equal(launchSettings({}, { ...env, BROWSER_USE_NATIVE_IDLE_MS: '0' }, 'darwin').idleMs, 0)
@@ -146,6 +147,7 @@ test('Windows native startup uses minimized creation and shared reuse on Chrome 
     const shared = launchSettings(config, {}, 'win32')
     assert.deepEqual(shared.channels, channel ? [channel] : ['chrome', 'msedge'])
     assert.equal(shared.directMinimize, true)
+    assert.deepEqual(shared.minimizedViewport, { width: 1400, height: 900 })
     assert.equal(shared.idleMs, 10000)
     assert.deepEqual(shared.options.args, [])
     assert.equal(launchSettings(config, { BROWSER_USE_NATIVE_IDLE_MS: '0' }, 'win32').idleMs, 0)
@@ -155,10 +157,47 @@ test('Windows native startup uses minimized creation and shared reuse on Chrome 
     for (const windowMode of [undefined, 'headless', 'visible']) {
       const other = launchSettings({ channel, windowMode }, {}, 'win32')
       assert.equal(other.directMinimize, false)
+      assert.equal(other.minimizedViewport, undefined)
       assert.equal(other.idleMs, 0)
       assert.equal(other.options.headless, windowMode !== 'visible')
     }
   }
+})
+
+test('Windows provides a usable renderer only for collapsed minimized tabs and restores native sizing on handoff', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { owner, tab, state, count } = mockWindow()
+  const native = new NativeWindows({})
+  owner.lifetime = new AbortController()
+  const size = { width: 1220, height: 740 }
+  const calls = []
+  const view = { clientWidth: 1080, clientHeight: 720 }
+  const session = { async send(method, params) {
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: view }
+    calls.push([method, params])
+  } }
+  const page = () => Object.assign(new EventEmitter(), { isClosed: () => false })
+  tab.page = page()
+  await native.prepareViewport(owner, tab, session, size)
+  assert.equal(owner.viewportOverrides, undefined)
+  view.clientHeight = 0
+  await native.prepareViewport(owner, tab, session, size)
+  assert.deepEqual(calls, [['Emulation.setDeviceMetricsOverride', { ...size, mobile: false, deviceScaleFactor: 0 }]])
+  const second = { ...tab, page: page() }
+  await native.prepareViewport(owner, second, session, size)
+  assert.equal(owner.viewportOverrides.pending.size, 2)
+  second.page.emit('close')
+  t.mock.timers.tick(300)
+  await tick()
+  assert.equal(calls.length, 2)
+  state.bounds.windowState = 'normal'
+  t.mock.timers.tick(300)
+  await tick()
+  assert.deepEqual(calls.slice(2), [['Emulation.clearDeviceMetricsOverride', undefined]])
+  assert.equal(count(), 1)
+  assert.equal(owner.viewportOverrides, undefined)
+  await assert.rejects(native.prepareViewport(owner, tab, session, size), /manual use/)
+  assert.equal(calls.length, 3)
 })
 
 function windowFixture({ focused = false, actualId = 7 } = {}) {

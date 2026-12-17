@@ -33,6 +33,11 @@ try {
   const url = 'http://127.0.0.1:' + fixture.address().port + '/'
   const open = async id => {
     const start = performance.now()
+    if (id === 'A') {
+      await call(id, 'tabs', { action: 'new' })
+      const page = client.conversations.get(id).active.page
+      console.log('Initial native viewport', await page.evaluate(() => [innerWidth, innerHeight]))
+    }
     const snapshot = await call(id, 'navigate', { url })
     const elapsed = Math.round(performance.now() - start)
     const owner = client.conversations.get(id)
@@ -48,6 +53,9 @@ try {
     const { processInfo } = await session.send('SystemInfo.getProcessInfo')
     const pid = processInfo.find(p => p.type === 'browser').id
     console.log('Native', id, owner.context.browser().version(), 'PID', pid, 'window', owner.windowId, 'open', elapsed, 'ms')
+    const dimensions = await owner.active.page.evaluate(() => [innerWidth, innerHeight])
+    console.log('Working native viewport', dimensions)
+    assert.ok(dimensions[0] >= 200 && dimensions[1] >= 120)
     return { snapshot, owner, pid }
   }
   assert.ok(client.settings.directMinimize)
@@ -64,6 +72,7 @@ try {
   assert.equal((await call('A', 'tabs', { action: 'list' })).activeTabId, tabId)
   await call('A', 'click', { ref: elements.find(el => el.kind === 'button').ref })
   assert.equal((await call('A', 'eval', { expression: 'out.textContent' }, 'eval')).value, 'draft-716')
+  console.log('Native input and click passed')
   const shot = await call('A', 'screenshot')
   assert.equal(Buffer.from(shot.base64, 'base64').readUInt16BE(0), 0xffd8)
   const second = await open('B')
