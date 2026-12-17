@@ -21,11 +21,17 @@ client.configureComponents(['basic', 'read', 'eval'])
 const call = (conversationId, op, args = {}, component = 'basic') =>
   client.call(op, { conversationId, component, ...args }, AbortSignal.timeout(30000))
 const fixture = createServer((req, res) => {
-  const loggedIn = (req.headers.cookie || '').includes('session=native-test')
-  if (!loggedIn) res.setHeader('Set-Cookie', 'session=native-test; HttpOnly; SameSite=Lax; Path=/')
+  const cookies = (req.headers.cookie || '').split('; ')
+  const loggedIn = cookies.includes('login=native-test')
+  const session = cookies.includes('session=native-test')
+  if (req.url === '/login') res.setHeader('Set-Cookie', [
+    'login=native-test; HttpOnly; SameSite=Lax; Max-Age=3600; Path=/',
+    'session=native-test; HttpOnly; SameSite=Lax; Path=/',
+  ])
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   res.end('<!doctype html><style>body{background:#1060e0}</style><title>' + (loggedIn ? 'Signed in' : 'Guest') +
-    '</title><p>编号 716</p><input id="draft"><button onclick="out.textContent=draft.value">Preview</button><output id="out"></output>')
+    '</title><p id="session">' + (session ? 'Current' : 'New') +
+    '</p><p>编号 716</p><input id="draft"><button onclick="out.textContent=draft.value">Preview</button><output id="out"></output>')
 })
 try {
   fixture.listen(0, '127.0.0.1')
@@ -38,7 +44,7 @@ try {
       const page = client.conversations.get(id).active.page
       console.log('Initial native viewport', await page.evaluate(() => [innerWidth, innerHeight]))
     }
-    const snapshot = await call(id, 'navigate', { url })
+    const snapshot = await call(id, 'navigate', { url: id === 'A' ? url + 'login' : url })
     const elapsed = Math.round(performance.now() - start)
     const owner = client.conversations.get(id)
     const session = owner.browserSession
@@ -61,6 +67,7 @@ try {
   assert.ok(client.settings.directMinimize)
   assert.equal(client.settings.idleMs, 10000)
   const first = await open('A')
+  assert.equal(first.snapshot.title, 'Guest')
   const { tabId, elements } = first.snapshot
   const ref = elements.find(el => el.selector === '#draft').ref
   await call('A', 'type', { ref, text: 'draft-', mode: 'fast' })
@@ -77,6 +84,7 @@ try {
   assert.equal(second.pid, first.pid)
   assert.notEqual(first.owner.windowId, second.owner.windowId)
   assert.equal(second.snapshot.title, 'Signed in')
+  assert.equal((await call('B', 'eval', { expression: 'document.querySelector("#session").textContent' }, 'eval')).value, 'Current')
   await assert.rejects(call('B', 'state', { tabId }), /unknown or closed/)
   await call('A', 'close')
   await call('B', 'close')
@@ -85,6 +93,11 @@ try {
   const next = await open('C')
   console.log('Native PID before and after idle', first.pid, next.pid)
   assert.equal(next.pid, first.pid, 'native idle process must be reused')
+  // Closing the last window can end a session on Windows. Check the persistent
+  // login separately without saving or re-injecting browser session cookies.
+  console.log('Browser session after closing all windows', (await call('C', 'eval', {
+    expression: 'document.querySelector("#session").textContent',
+  }, 'eval')).value)
   assert.equal(next.snapshot.title, 'Signed in')
   assert.equal((await call('C', 'eval', { expression: 'draft.value' }, 'eval')).value, '')
   const shot = await call('C', 'screenshot')
