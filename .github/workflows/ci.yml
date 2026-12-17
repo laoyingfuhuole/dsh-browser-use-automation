@@ -98,8 +98,19 @@ jobs:
         shell: bash
         run: |
           mkdir -p consumer
-          npm install --prefix consumer --ignore-scripts --no-package-lock --no-audit --no-fund ./release/*.tgz
+          npm install --prefix consumer --strict-peer-deps --ignore-scripts --no-package-lock --no-audit --no-fund ./release/*.tgz \
+            @deepseek-ai/dsh-tools@0.3.0-rc.3 @deepseek-ai/dsh-system-prompt@0.3.0-rc.3
           node consumer/node_modules/dsh-browser-use-automation/scripts/prepare-release.mjs --check
+      - name: Check scoped Native and PTC registrations and previous DSH peers
+        if: runner.os == 'macOS'
+        run: |
+          npm install --prefix consumer --strict-peer-deps --ignore-scripts --no-package-lock --no-audit --no-fund \
+            @deepseek-ai/dsh-session-projection@0.3.0-rc.3 @deepseek-ai/dsh-tool-registry-native@0.3.0-rc.3 \
+            @deepseek-ai/dsh-tool-registry-ptc@0.3.0-rc.3
+          (cd consumer && node --input-type=module < ../scripts/smoke-dsh.mjs)
+          npm install --prefix previous --strict-peer-deps --ignore-scripts --no-package-lock --no-audit --no-fund ./release/*.tgz \
+            @deepseek-ai/dsh-tools@0.2.2-rc.5 @deepseek-ai/dsh-system-prompt@0.2.2-rc.5
+          (cd previous && node --input-type=module < ../scripts/smoke-dsh.mjs)
       - name: Exercise all tools and monitor foreground activation
         if: runner.os == 'macOS'
         run: swift scripts/check-playwright-focus.swift consumer/node_modules/dsh-browser-use-automation

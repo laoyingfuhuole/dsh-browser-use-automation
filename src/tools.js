@@ -126,6 +126,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       const execute = definition.execute
       const wrapped = options.signal ? {
         ...definition,
+        ...options.guidance ? { guidance: options.guidance } : {},
         // A cold browser launch has its own 25-second timeout. Warm calls keep the tool deadline.
         timeoutMs: definition.timeoutMs + 30_000,
         async execute(args, exec) {

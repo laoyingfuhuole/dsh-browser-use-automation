@@ -1,17 +1,17 @@
 {
   "schema": 1,
   "name": "dsh-browser-use-automation",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "files": {
     "LICENSE": "808e79b6162ecf82dc98f5823f2fdac5a876ce099ebe388e96a145bc33864e9c",
-    "README.md": "f8cc7a687ff1912350228808739661ead0b82232c5cdb64ffb411aec81d70584",
+    "README.md": "36a291b83cdb435dc986c1c9c9e453d5bc3c87fbbd54419deab7c5a0c008003e",
     "cordis.patch.yml": "5b61588ba9dd4485cb90d65285b75c8bbe74f844d52a0ba91d72f297553160c0",
-    "index.js": "713755f3cb6eaa99a8c98eed97c1ace8174d9c4d8d075473b80ef6c6ca874b90",
-    "package.json": "750c0e2d880f9c046cc788b98ac3e82609aa819a90d7f289db3036bf3c1db25e",
+    "index.js": "c0289629f2aa004fec8f676454731d43bdd06a814974e19caba7152159b2f93b",
+    "package.json": "4a67fd8f202047d72fada788da22a3fedf66d53ea19b821dcd8d6ce0b0678aa6",
     "scripts/check-install.mjs": "cde2ab35a156f18f85324268f4ad9d60f7e2b3c87c9b079113492586f46985b7",
     "scripts/prepare-release.mjs": "634cf500c16bb56b82cc217661fe25d674025d5d5ff9e6e96772724609e44957",
     "src/basic.js": "566eb4b11055d7927586dd9d020076ccbb5703d3ddb6c619fe56349881e1ae25",
-    "src/component.js": "b2d28632a97f0fe80d73865febbf0185985017b0e65fd1764703652b7a2f3ad2",
+    "src/component.js": "b1e308d0d42fa6ce3a267f99ad413aae7a5fa32f203eb6fa6c61408ee81b70bf",
     "src/components.json": "24bc8161fafc66ed64c20d4f5353e07a9afb4454ccb79227ee080ea45ed9b322",
     "src/core.js": "296464e51a14c858f6d9a379e0d2e9cf4e0cbe870f647fe268ab261597c81534",
     "src/download-quota.js": "dab60ce725d2bc489b0afb51eeea0dffa1f76a7606f467e06259018c5b6054ce",
@@ -36,9 +36,9 @@
     "src/playwright-client.js": "f3a452875797123a1cc5433a46d6cf28a330be82e401d61c0ca2aea1ce1c179a",
     "src/playwright-downloads.js": "a0b3657d270dbde5c83e37cdb31786f1e83864363410598b6ce18f7d34571f39",
     "src/playwright-page.js": "792812b6207c4adccbc777c619046558d3a94520027ef29eae287d2261c0ea2f",
-    "src/prompts.js": "d94e0d9968fd78f4ac14909959046fb298da656f5474e9ea45be361e827b3d79",
+    "src/prompts.js": "40535849bbcd4ee47ff4552530ef90b8001270e5939df51a517daf64dc43e5f0",
     "src/read.js": "07891cec1d91cbde2d2c0c99e93aa4a057c3e9ebdd24e43be94e02570765c242",
     "src/requests.js": "f1ca7bb0e00d59baa424028ae41d8e8728a3dfec64bb9dd6dd6548a28c26c641",
-    "src/tools.js": "b739aabcaf78cf3b18dc1f7fb5a718ec3e55396821f96ebdb0368035e11ec89c"
+    "src/tools.js": "977803c9aa9bed0ab9847c4a798d5d8836d013a4adee11a6d453663099d3fcd5"
   }
 }

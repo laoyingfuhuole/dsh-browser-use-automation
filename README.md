@@ -4,9 +4,11 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 ## 安装和升级
 
-在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`，也可执行 `dsh plugin add dsh-browser-use-automation`。如需手动安装，将 DSH profile 的同名依赖指向下载的 `.tgz` 绝对路径，并在 `dsh.profile.bundles` 中启用 `dsh-browser-use-automation`，再安装依赖并重载 DSH。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.0.1)
+在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`。使用 CLI 时指定需要安装的 profile，例如 `dsh plugin --profile web add dsh-browser-use-automation`。如需从本地安装，可将命令末尾的包名替换为下载的 `.tgz` 绝对路径，然后重载相应的 DSH profile。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/latest)
 
-需要 Node.js 22.19 或以上版本、兼容的 DeepSeek Harness 和已安装的浏览器。macOS 默认使用 Google Chrome。Windows 优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。Chrome 已安装但启动失败时，工具会报告具体原因。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
+插件支持从 DSH 0.1.1-rc.2 到 0.3 系列的宿主，最低需要 Node.js 22.19。使用 CLI 时还要满足宿主的 Node.js 要求，例如 DSH 0.3.0-rc.3 需要 `^24.22.3 || >=26.13.1`。桌面版自带运行环境。
+
+macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。Chrome 已安装但启动失败时，工具会报告具体原因。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
 
 **从 0.9.0 升级**前请结束正在运行的网页任务。升级后第一次访问需要账号的网站，请在插件专用的 Chrome 或 Edge 资料中登录一次，之后新对话可复用。旧 Electron 登录资料、下载的运行时都保留在磁盘原处。需要原版 Dock 窗口或通知、剪贴板逐次授权时，可从原包切回 0.9.0 并重载。旧的 `ELECTRON_PATH` 和 `BROWSER_USE_BACKEND` 配置在 1.0 中不再参与浏览器选择。[0.9.0 说明](https://github.com/laoyingfuhuole/dsh-browser-use-automation/blob/v0.9.0/README.md)
 
@@ -44,6 +46,8 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 | 高级 JavaScript | `browser-use-eval` / `dsh-browser-use-automation/eval` | 仅向模型直接暴露 eval |
 
 每个组件可在 DSH 插件页独立启停。工具组关闭时会撤销该组工具和提示，并取消待处理的调用。关闭核心会释放浏览器。通过 bundle 安装能加载表中的全部六个组件。[组件清单](cordis.patch.yml)
+
+DSH 0.3 的 Native 模式直接列出浏览器工具，PTC 模式通过 `run_code` 调用同一组工具。插件按当前智能体可用的工具提供使用说明。当前智能体无法使用任何浏览器工具时，浏览器提示词会自动隐藏。
 
 | 工具 | 用途 |
 | --- | --- |

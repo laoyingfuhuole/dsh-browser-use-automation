@@ -4,7 +4,7 @@ import { verifyInstallation } from './src/integrity.js'
 
 export const name = 'dsh-browser-use-automation'
 // 核心只提供 browserUse；工具组件依赖该服务，核心关闭时由 Cordis 级联卸载。
-export const inject = ['systemPrompt']
+export const inject = ['systemPrompt', 'tools']
 export const provide = 'browserUse'
 
 /**
@@ -25,7 +25,8 @@ export function apply(ctx, config = {}) {
   })
   ctx.provide('browserUse', core)
 
-  // 通用约束只出现一次，各工具组件单独拥有自己的使用提示。
+  // DSH 0.3 renders guidance with the tools available to the current agent.
+  if (typeof ctx.tools.setRoot === 'function') return
   const removePrompt = ctx.systemPrompt.section({
     name: 'tool:dsh-browser-use-automation',
     order: 150,
