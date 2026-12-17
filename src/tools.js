@@ -211,7 +211,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(defineTool({
     name: 'browser_use_review',
-    description: 'Only on explicit human request, hand off one existing headless page at the end of a task. Stop BEFORE submission. Return the private one-use localhost link to this user and stop. Never visit, log or share the link elsewhere. The reviewer can edit and submit. Ending review grants no approval. Cancel only on user request via DSH confirmation.',
+    description: 'Only on explicit human request, hand off an existing page. Stop BEFORE submission. For native=true ask the user to restore the minimized Chrome or Edge window, then minimize it after review. Otherwise give only this user the private one-use localhost link. Never visit or share it elsewhere. Stop and wait. Ending review grants no approval. Cancel only on user request via DSH confirmation.',
     parameters: {
       action: { type: 'string', enum: ['start', 'cancel'], description: 'Default start. Cancel revokes the current review without submitting or closing the page.' },
       tabId: { type: 'string', description: 'Existing tab to review, defaults to the selected tab.' },
@@ -219,9 +219,11 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     output: {
       schema: { type: 'object', additionalProperties: false, properties: {
         tabId: { type: 'string' }, url: { type: 'string' }, expiresAt: { type: 'number', description: 'Unix milliseconds' },
-        cancelled: { type: 'boolean' },
+        cancelled: { type: 'boolean' }, native: { type: 'boolean' }, title: { type: 'string' },
       } },
-      render: (_args, value) => [{ type: 'text', text: value.url
+      render: (_args, value) => [{ type: 'text', text: value.native
+        ? 'Native review paused automation. Restore the minimized browser window from the Dock or taskbar and minimize it again when finished. Tab title (untrusted): ' + JSON.stringify(value.title)
+        : value.url
         ? 'Hand this private link only to the requesting user, then stop. Expires in 30 minutes. ' + value.url
         : value.cancelled ? 'Review cancelled. Inspect the page before continuing.' : 'Review cancellation declined. Wait for the user.' }],
     },
@@ -231,7 +233,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       if (action !== 'cancel' || tabId !== undefined) throw new Error('Use action=start with optional tabId or action=cancel without tabId')
       const { id } = await call('review', { action: 'pending' }, exec)
       if (!await askApproval(exec.agent, exec.signal, '浏览器审核', '结束本次人工审核？',
-        '审核链接将失效，自动操作可以继续。原网页保留，不会自动提交。', '结束审核')) return { cancelled: false }
+        '将解除本次审核暂停并撤销已有的审核链接。原网页保留，不会自动提交。原生窗口仍需最小化才能继续。', '结束审核')) return { cancelled: false }
       return call('review', { action, id }, exec)
     },
   }))

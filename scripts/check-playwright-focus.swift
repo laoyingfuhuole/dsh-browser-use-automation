@@ -26,6 +26,7 @@ smoke.executableURL = URL(fileURLWithPath: "/usr/bin/env")
 smoke.arguments = ["node", "--no-addons", "scripts/smoke-playwright.mjs"] + Array(CommandLine.arguments.dropFirst())
 var env = ProcessInfo.processInfo.environment
 env.removeValue(forKey: "BROWSER_USE_HEADLESS") // Verify the actual default.
+env.removeValue(forKey: "BROWSER_USE_WINDOW_MODE")
 smoke.environment = env
 try smoke.run()
 func sample() {

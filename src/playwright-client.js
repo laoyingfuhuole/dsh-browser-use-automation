@@ -7,6 +7,7 @@ import { DownloadStore } from './playwright-downloads.js'
 import { createPage, untilAborted } from './playwright-page.js'
 import { inputErrorMessage } from './page-actions.js'
 import { startReview } from './review.js'
+import { ensureMinimized, startNativeReview, whileMinimized } from './native-window.js'
 
 function absolute(name, value) {
   if (!isAbsolute(value)) throw new Error(name + ' must be an absolute path')
@@ -20,22 +21,36 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   const channel = requestedChannel ?? (platform === 'win32' && executablePath ? 'msedge' : 'chrome')
   if (!['chrome', 'msedge'].includes(channel)) throw new Error('browser channel must be chrome or msedge')
   if (executablePath !== undefined) absolute('BROWSER_USE_EXECUTABLE_PATH', executablePath)
-  const headless = config.headless ?? ({ '1': true, '0': false }[env.BROWSER_USE_HEADLESS ?? '1'])
+  const windowMode = config.windowMode ?? env.BROWSER_USE_WINDOW_MODE
+  if (windowMode !== undefined && !['headless', 'visible', 'native'].includes(windowMode)) {
+    throw new Error('BROWSER_USE_WINDOW_MODE must be headless, visible or native')
+  }
+  const headless = windowMode === undefined
+    ? config.headless ?? ({ '1': true, '0': false }[env.BROWSER_USE_HEADLESS ?? '1'])
+    : windowMode === 'headless'
   if (typeof headless !== 'boolean') throw new Error('headless must be boolean or BROWSER_USE_HEADLESS must be 0 or 1')
   const { width = 1400, height = 900 } = config
   const home = join(env.DSH_HOME || join(homedir(), '.dsh'), 'browser-use')
   const mode = env.BROWSER_USE_SESSION_MODE ?? 'shared'
   if (!['shared', 'conversation', 'isolated'].includes(mode)) throw new Error('Playwright session mode must be shared, conversation or isolated.')
+  const directMinimize = windowMode === 'native' && (platform === 'win32' || (platform === 'darwin' && channel === 'chrome'))
+  const idleMs = directMinimize && mode === 'shared' ? Number(env.BROWSER_USE_NATIVE_IDLE_MS ?? 10_000) : 0
+  if (!Number.isSafeInteger(idleMs) || idleMs < 0 || idleMs > 2_147_483_647) {
+    throw new Error('BROWSER_USE_NATIVE_IDLE_MS must be an integer from 0 to 2147483647')
+  }
   return {
     root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright'),
     channels: platform === 'win32' && requestedChannel === undefined && executablePath === undefined
       ? ['chrome', 'msedge'] : [channel],
     downloadDir: env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads'),
     mode,
+    native: windowMode === 'native',
+    directMinimize, idleMs,
     options: {
       ...(executablePath ? { executablePath } : {}), headless, chromiumSandbox: true,
       viewport: headless ? { width, height } : null,
-      args: ['--window-size=' + width + ',' + height],
+      // Explicit geometry can override the browser's initial minimized state.
+      args: directMinimize ? [] : ['--window-size=' + width + ',' + height],
       acceptDownloads: false, permissions: [], timeout: 25_000,
     },
   }
@@ -145,7 +160,22 @@ class Conversation {
     }
     // Older Chromium and multiple user-created windows may not identify a unique active tab.
     if (selected.length !== 1) return
-    const targetId = selected[0].targetId
+    const pageId = await this.pageIdForTab(selected[0].targetId)
+    for (const tab of this.tabs.values()) {
+      await tab.ready
+      if (tab.pageTargetId === pageId) {
+        if (this.active !== previous) return
+        for (const popup of guarded) if (popup !== tab) this.backgroundPopups.delete(popup)
+        if (this.followSelectionAfterClose || (!this.client.settings.options.headless && !this.backgroundPopups.has(tab))) {
+          this.setActive(tab)
+        }
+        return tab
+      }
+    }
+  }
+
+  async pageIdForTab(targetId) {
+    const session = this.browserSession
     let pageId = this.tabTargets.get(targetId)
     if (!pageId) {
       // A native tab and its Playwright Page have different target IDs. Resolve the
@@ -172,22 +202,15 @@ class Conversation {
       }
       if (pageId) this.tabTargets.set(targetId, pageId)
     }
-    for (const tab of this.tabs.values()) {
-      await tab.ready
-      if (tab.pageTargetId === pageId) {
-        if (this.active !== previous) return
-        for (const popup of guarded) if (popup !== tab) this.backgroundPopups.delete(popup)
-        if (this.followSelectionAfterClose || (!this.client.settings.options.headless && !this.backgroundPopups.has(tab))) {
-          this.setActive(tab)
-        }
-        return tab
-      }
-    }
+    return pageId
   }
 
   async activate(tab, native, signal) {
     signal.throwIfAborted()
-    if (native !== tab) await tab.page.bringToFront()
+    if (native !== tab) {
+      if (this.host.native) await this.host.native.select(this, tab, signal)
+      else await tab.page.bringToFront()
+    }
     this.backgroundPopups.delete(tab)
     this.setActive(this.target(tab.id))
     signal.throwIfAborted()
@@ -197,6 +220,10 @@ class Conversation {
     const task = this.tabQueue.then(() => {
       signal.throwIfAborted()
       this.assertAutomatable()
+      if (this.host.native) return ensureMinimized(this).then(() => {
+        signal.throwIfAborted()
+        return perform()
+      })
       return perform()
     })
     this.tabQueue = task.catch(() => {})
@@ -208,7 +235,7 @@ class Conversation {
   }
 
   async handoff(tabId, signal) {
-    if (!this.client.settings.options.headless) throw new Error('Use the existing visible browser window for review.')
+    if (!this.host.native && !this.client.settings.options.headless) throw new Error('Use the existing visible browser window for review.')
     return this.enqueue(signal, async () => {
       const tab = this.target(tabId)
       await tab.ready
@@ -216,6 +243,7 @@ class Conversation {
       if (!/^https?:/i.test(tab.page.url())) throw new Error('Review requires an existing http(s) page.')
       if ([...this.tabs.values()].some(t => t.busy)) throw new Error('Wait for pending page operations to finish before review.')
       await this.activate(tab, await this.syncNativeSelection(), signal)
+      if (this.host.native) return startNativeReview(this, tab, signal)
       const review = await startReview(tab, signal, () => {
         this.review = undefined
         tab.invalidateRefs()
@@ -245,6 +273,7 @@ class Conversation {
       tab.ui.assertUnblocked()
       const perform = async selected => {
         await this.activate(tab, selected, signal)
+        if (this.host.native) return whileMinimized(this, tab, signal, active => tab.run(op, args, active, job))
         return tab.run(op, args, signal, job)
       }
       // A slow tab must not hold the conversation's selection lock. Reacquire
@@ -281,21 +310,22 @@ class Conversation {
     })
   }
 
-  async close() {
+  async close(keepWarm) {
     this.lifetime.abort(new Error('conversation closed'))
     await this.ready.catch(() => {})
-    await this.release()
+    await this.release(keepWarm)
   }
 
-  async release() {
+  async release(keepWarm = false) {
     if (!this.host.members.delete(this)) return
     this.host.windows.delete(this.windowId)
     this.host.downloads?.cancel(this.id, 'conversation closed')
-    if (!this.host.members.size) {
-      await this.host.close()
-    } else {
-      await Promise.all([...this.pages.keys()].map(page => page.close().catch(() => {})))
-    }
+    const grace = keepWarm && !this.client.disposed && this.client.settings.idleMs
+    if (!this.host.members.size && !grace) return this.host.close()
+    await Promise.all([...this.pages.keys()].map(page => page.close().catch(() => {})))
+    if (this.host.members.size || this.host.closed || this.host.closing) return
+    if (grace && !this.client.disposed && !this.host.context.pages().length) this.host.park(grace)
+    else await this.host.close()
   }
 }
 
@@ -320,6 +350,7 @@ export class PlaywrightClient {
       this.hosts.set(key, host)
       host.onClosed = () => { if (this.hosts.get(key) === host) this.hosts.delete(key) }
     }
+    host.cancelIdle()
     host.members.add(conversation)
     return host
   }
@@ -344,9 +375,9 @@ export class PlaywrightClient {
     return Boolean(conversation?.context && !conversation.lifetime.signal.aborted)
   }
 
-  close(conversation) {
+  close(conversation, keepWarm = false) {
     this.forget(conversation)
-    const closing = conversation.close().finally(() => {
+    const closing = conversation.close(keepWarm).finally(() => {
       if (this.closing.get(conversation.id) === closing) this.closing.delete(conversation.id)
     })
     this.closing.set(conversation.id, closing)
@@ -383,7 +414,8 @@ export class PlaywrightClient {
     }
     if (!['requests', 'respond', 'prepareUpload', 'upload'].includes(op)) conversation?.assertAutomatable()
     if (op === 'close' || op === 'reset') {
-      if (conversation) await this.close(conversation)
+      if (conversation?.host.native && conversation.windowId !== undefined) await ensureMinimized(conversation)
+      if (conversation) await this.close(conversation, op === 'close')
       return op === 'reset' ? { reset: true } : { closed: true }
     }
     if (op === 'tabs') {
@@ -428,6 +460,8 @@ export class PlaywrightClient {
   dispose() {
     this.disposed = true
     for (const conversation of this.conversations.values()) this.close(conversation).catch(() => {})
-    return Promise.allSettled(this.closing.values())
+    const pending = [...this.closing.values()]
+    for (const host of this.hosts.values()) if (!host.members.size) pending.push(host.close())
+    return Promise.allSettled(pending)
   }
 }

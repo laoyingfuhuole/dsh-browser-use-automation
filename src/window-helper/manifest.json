@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "DSH Browser Window Helper",
+  "version": "1.0",
+  "description": "Select tabs in minimized DSH browser windows without activating Chrome.",
+  "background": { "service_worker": "worker.js" }
+}

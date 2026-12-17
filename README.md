@@ -2,6 +2,20 @@
 
 DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动本机浏览器，每个对话拥有自己的窗口和标签页，各对话默认共享网站登录。首次打开页面才启动浏览器，空会话查询标签、请求或下载时无需启动。
 
+## Windows 测试版 1.1.0-rc.1
+
+本分支提供原生后台窗口和启动优化。测试时请使用对应提交的 GitHub Actions 构建产物 `tested-npm-tarball`，解压 ZIP 后安装其中的 `.tgz`，确认插件版本为 `1.1.0-rc.1`。以下 PowerShell 示例假设安装包在当前目录，使用 DSH 的 `web` 配置。
+
+```powershell
+dsh plugin --profile web add .\dsh-browser-use-automation-1.1.0-rc.1.tgz
+$env:BROWSER_USE_WINDOW_MODE = 'native'
+dsh web
+```
+
+桌面版请安装到实际使用的 profile，在浏览器核心配置里设置 `windowMode: native` 后重载。已经运行的桌面进程不会继承另一个 PowerShell 窗口中的变量。默认仍是无界面模式。
+
+验收时在其他应用中保持输入焦点，让模型分别在 A、B 两个标签上填表和查资料，再回到 A 等待人工审核。留意首次打开、切换标签时是否闪窗或抢焦点。从任务栏恢复后修改草稿，再次最小化，确认模型能重新读取修改。测试复用时让模型关闭最后一个对话窗口，10 秒内在同一 DSH 实例的新对话打开网页，核对浏览器主进程 PID、登录状态和标签隔离。需要对照 Edge 时可单独设置 `BROWSER_USE_CHANNEL=msedge`。从源码运行 `npm run smoke:native` 可用临时资料和本机测试页检查原生模式。
+
 ## 安装和升级
 
 在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`。使用 CLI 时指定需要安装的 profile，例如 `dsh plugin --profile web add dsh-browser-use-automation`。如需从本地安装，可将命令末尾的包名替换为下载的 `.tgz` 绝对路径，然后重载相应的 DSH profile。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/latest)
@@ -17,6 +31,8 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 | 配置 | 行为 |
 | --- | --- |
 | 默认 | 无界面运行。每个对话首次操作时分配独立窗口，窗口内可开多个标签。默认共用持久登录资料，退出账号会影响使用同一资料的对话。 |
+| `BROWSER_USE_WINDOW_MODE=native` | 实验性原生后台窗口。macOS Chrome、Windows Chrome 和 Edge 直接创建最小化窗口，可从程序坞或任务栏恢复。也可在核心组件设置 `windowMode: native`。 |
+| `BROWSER_USE_NATIVE_IDLE_MS` | 在上述浏览器的原生模式下共享登录时生效。工具关闭最后一扇窗口后，空进程默认保留 10000 毫秒，供同一 DSH 实例中的下一次访问复用。设为 0 可立即退出。 |
 | `BROWSER_USE_HEADLESS=0` | 使用原生可见窗口、地址栏和标签栏，适合手动或扫码登录。也可在核心组件配置 `headless: false`。可见模式启动窗口或切换标签时可能切到前台。 |
 | `BROWSER_USE_CHANNEL=chrome` 或 `msedge` | 固定使用指定浏览器。Chrome 和 Edge 各自保存登录。此前在 Windows 使用 Edge 登录的用户可指定 `msedge` 继续使用原资料。 |
 | `BROWSER_USE_EXECUTABLE_PATH` | 指定非标准安装的浏览器可执行文件绝对路径。Windows 单独指定路径时沿用旧版实验分支的 `msedge` 资料目录。 |
@@ -24,7 +40,21 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 
 在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/<channel>/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。
 
-## 后台完成后交给人审核
+## 从程序坞或任务栏接手原生窗口（实验性）
+
+启动 DSH 前设置 `BROWSER_USE_WINDOW_MODE=native`，或在核心组件设置 `windowMode: native`。可选值还有 `headless` 和 `visible`。组件的 `windowMode` 优先于环境变量，显式窗口模式优先于旧的 `headless` 开关。未配置时保留原有默认行为。
+
+1. 告诉模型「填写完成后留给我审核，不要提交」。工具会选中目标标签并暂停该对话，不生成审核链接。
+2. 从 Windows 任务栏或 Mac 程序坞按标题找到最小化的浏览器窗口。可使用原生地址栏和所有标签页，手动修改直接作用于网页。不要关闭仍需保留的标签。
+3. 看完后再次最小化原窗口（Mac 可按 ⌘M），再告诉模型下一步。切换到其他应用不会解除暂停。重新最小化只结束交接，不代表批准提交。模型应重新获取快照。
+
+原生模式使用插件专用浏览器资料。它通过 Playwright 私有管道加载随包的窗口辅助扩展，使用 Chrome 的标签 API 在不激活整扇窗口的情况下切换标签。扩展没有网站权限、网页注入脚本或对外消息接口。需要浏览器允许通过管道加载本地扩展，受管理设备可能禁用此能力。失败时不会退回到主动弹出窗口。
+
+macOS Chrome、Windows Chrome 和 Edge 的原生模式采用浏览器记住的窗口尺寸，启动时不指定 `width` 和 `height`，以免浏览器覆盖初始最小化状态。插件会先确认窗口已最小化，再访问目标网页。共享进程不会向新对话转交旧标签或未提交的草稿。空进程在保留期间仍占用内存。重置活动对话、退出浏览器或停用核心不会启动新的保留计时。
+
+此模式优先在 macOS Chrome 验证。网站另开的弹窗和系统对话框仍可能影响前台，Windows 和 Edge 尚待实机验证。需要全程无界面时保留默认模式。
+
+## 无界面模式下的人工审核
 
 可以直接对模型说「把表格填好，先不要提交，留给我人工审核」。保持默认无界面模式即可。普通任务不启动审核服务，也不会自动打开审核页。
 

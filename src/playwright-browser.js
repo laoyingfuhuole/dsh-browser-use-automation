@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { verifyInstallation } from './integrity.js'
+import { launchNative, NativeWindows } from './native-window.js'
 
 function installPageUI(trackNativeTabs) {
   const installed = Symbol.for('dsh-browser-use-automation.page-ui')
@@ -22,12 +23,13 @@ function installPageUI(trackNativeTabs) {
   }
 }
 
-export async function launchSystemBrowser(chromium, { root, channels, options }, profileKey) {
+export async function launchSystemBrowser(chromium, { root, channels, options, native }, profileKey) {
   for (const channel of channels) {
     const profile = profileKey ? join(root, channel, profileKey) : ''
     if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
     try {
-      return await chromium.launchPersistentContext(profile, options.executablePath ? options : { ...options, channel })
+      const launch = options.executablePath ? options : { ...options, channel }
+      return native ? await launchNative(chromium, profile, launch) : await chromium.launchPersistentContext(profile, launch)
     } catch (cause) {
       // Only Playwright's channel lookup failure permits a fallback. A launch
       // crash or locked profile must surface even if a different browser exists.
@@ -68,6 +70,7 @@ export class BrowserHost {
     const context = await launchSystemBrowser(chromium, this.client.settings, profileKey)
     this.context = context
     context.once('close', () => {
+      this.cancelIdle()
       this.closed = true
       this.downloads?.dispose()
       for (const member of this.members) {
@@ -77,9 +80,23 @@ export class BrowserHost {
       if (!this.closing) this.onClosed()
     })
     this.session = await context.browser().newBrowserCDPSession()
+    if (this.client.settings.native) {
+      this.native = new NativeWindows(this)
+      await this.native.start()
+    }
     this.downloads = await this.client.downloads.attach(this.session,
       frameId => this.owners.get(this.frames.get(frameId))?.id, () => this.client.groups.has('files'))
     context.on('page', page => {
+      // A person can open a new window from the Dock while the host is idle.
+      // Never close that window just because the last automation timer expires.
+      if (this.idleTimer) this.cancelIdle()
+      if (this.client.settings.idleMs && !this.members.size) {
+        page.once('close', () => {
+          if (!this.closed && !this.closing && !this.members.size && !context.pages().length) {
+            void this.close().catch(() => {})
+          }
+        })
+      }
       const pending = this.route(page).catch(() => {})
       this.routing.add(pending)
       pending.finally(() => this.routing.delete(pending))
@@ -140,8 +157,13 @@ export class BrowserHost {
   async allocateWindow(owner) {
     let page = this.initialPage
     this.initialPage = undefined
-    if (!page || page.isClosed()) {
-      const created = this.session.send('Target.createTarget', { url: 'about:blank', newWindow: true })
+    if (this.client.settings.directMinimize) {
+      page = await this.native.createMinimizedWindow()
+    } else if (!page || page.isClosed()) {
+      const created = this.session.send('Target.createTarget', {
+        url: 'about:blank', newWindow: true,
+        ...this.native ? { windowState: 'minimized', focus: false, background: true } : {},
+      })
       const arrival = this.context.waitForEvent('page', { timeout: 10000, predicate: async candidate => {
         const info = await this.inspect(candidate).catch(() => null)
         return info?.targetId === (await created).targetId
@@ -157,6 +179,7 @@ export class BrowserHost {
   }
 
   async newTab(owner, signal, replacingLast = false) {
+    if (this.native) return this.createInOrder(() => this.native.newTab(owner, signal))
     // With a single window use Chrome's native new-tab command. This also works
     // on sandboxed documents and while a synchronous dialog blocks the renderer.
     const native = await this.createInOrder(async () => {
@@ -236,8 +259,26 @@ export class BrowserHost {
     await Promise.all([watch(session), ...page.frames().map(attachChild)])
   }
 
+  cancelIdle() {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
+  }
+
+  park(ms) {
+    this.cancelIdle()
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (!this.members.size && !this.closed && !this.context.pages().length) void this.close().catch(() => {})
+    }, ms)
+    this.idleTimer.unref()
+  }
+
   close() {
-    this.closing ??= this.ready.catch(() => {}).then(() => this.context?.close()).finally(() => this.onClosed())
+    this.cancelIdle()
+    this.closing ??= this.ready.catch(() => {}).then(async () => {
+      await this.native?.dispose()
+      await this.context?.close()
+    }).finally(() => this.onClosed())
     return this.closing
   }
 }

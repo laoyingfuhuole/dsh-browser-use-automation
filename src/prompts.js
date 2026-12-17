@@ -6,7 +6,7 @@ export const corePrompt = [
   'Cancellation cannot undo effects. Inspect state before continuing. Never automatically repeat a mutation, close or reset.',
 ].join(' ')
 
-export const reviewPrompt = 'Only when asked for manual review or handoff, stop before submission, call browser_use_review on the final tab, give only the requesting user the exact private local link and stop. Never visit it. After the person finishes, get a fresh snapshot before continuing. Review ending does not authorize submission.'
+export const reviewPrompt = 'Only when asked for manual review or handoff, stop before submission and call browser_use_review on the final tab. For native review, tell the person to restore the minimized browser from the Dock or taskbar, then minimize it after review. For link review, give only the requesting user the exact private local link and never visit it. Stop. After the person finishes, get a fresh snapshot before continuing. Review ending does not authorize submission.'
 
 export const componentPrompts = {
   basic: [

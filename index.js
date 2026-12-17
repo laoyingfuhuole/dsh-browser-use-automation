@@ -11,7 +11,7 @@ export const provide = 'browserUse'
  * DSH 加载插件时调用 apply。默认参数 {} 允许不传配置；JSDoc 中的类型只帮助
  * 编辑器提示，不会把文件变成 Java 或 TypeScript，也不负责运行时参数检查。
  * @param {import('@deepseek-ai/cordis').Context} ctx 工具注册和资源管理上下文。
- * @param {{width?: number, height?: number, screenshotDir?: string}} [config] 窗口尺寸与截图目录。
+ * @param {{width?: number, height?: number, screenshotDir?: string, headless?: boolean, windowMode?: 'headless'|'visible'|'native'}} [config] 窗口模式、尺寸与截图目录。
  */
 export function apply(ctx, config = {}) {
   // 市场 GUI 更新也走这个加载入口；整包不一致就拒绝注册，提示用户完整重装并重载。

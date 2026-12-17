@@ -1,0 +1,90 @@
+// Opt-in real browser check. Uses only a temporary profile and loopback pages.
+// CI runs it against the installed artifact, independently of the headless suite.
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+
+const root = process.argv[2] ? pathToFileURL(resolve(process.argv[2]) + sep) : new URL('../', import.meta.url)
+const { PlaywrightClient } = await import(new URL('src/playwright-client.js', root))
+if (!['win32', 'darwin'].includes(process.platform)) throw new Error('Run this check on Windows or macOS')
+const home = mkdtempSync(join(tmpdir(), 'dsh-native-smoke-'))
+const client = new PlaywrightClient({ windowMode: 'native' }, {
+  DSH_HOME: home, BROWSER_USE_SESSION_MODE: 'shared',
+  BROWSER_USE_CHANNEL: process.env.BROWSER_USE_CHANNEL,
+})
+client.configureComponents(['basic', 'read', 'eval'])
+const call = (conversationId, op, args = {}, component = 'basic') =>
+  client.call(op, { conversationId, component, ...args }, AbortSignal.timeout(30000))
+const fixture = createServer((req, res) => {
+  const loggedIn = (req.headers.cookie || '').includes('session=native-test')
+  if (!loggedIn) res.setHeader('Set-Cookie', 'session=native-test; HttpOnly; SameSite=Lax; Path=/')
+  res.setHeader('Content-Type', 'text/html; charset=utf-8')
+  res.end('<!doctype html><title>' + (loggedIn ? 'Signed in' : 'Guest') +
+    '</title><p>编号 716</p><input id="draft"><button onclick="out.textContent=draft.value">Preview</button><output id="out"></output>')
+})
+try {
+  fixture.listen(0, '127.0.0.1')
+  await once(fixture, 'listening')
+  const url = 'http://127.0.0.1:' + fixture.address().port + '/'
+  const open = async id => {
+    const start = performance.now()
+    const snapshot = await call(id, 'navigate', { url })
+    const elapsed = Math.round(performance.now() - start)
+    const owner = client.conversations.get(id)
+    const session = owner.browserSession
+    const { bounds } = await session.send('Browser.getWindowBounds', { windowId: owner.windowId })
+    const windows = await owner.host.native.worker()
+    const state = await windows.evaluate(async windowId => {
+      const w = await chrome.windows.get(windowId)
+      return { state: w.state, focused: w.focused }
+    }, owner.windowId)
+    assert.equal(bounds.windowState, 'minimized')
+    assert.deepEqual(state, { state: 'minimized', focused: false })
+    const { processInfo } = await session.send('SystemInfo.getProcessInfo')
+    const pid = processInfo.find(p => p.type === 'browser').id
+    console.log('Native', id, owner.context.browser().version(), 'PID', pid, 'window', owner.windowId, 'open', elapsed, 'ms')
+    return { snapshot, owner, pid }
+  }
+  assert.ok(client.settings.directMinimize)
+  assert.equal(client.settings.idleMs, 10000)
+  const first = await open('A')
+  const { tabId, elements } = first.snapshot
+  const ref = elements.find(el => el.selector === '#draft').ref
+  await call('A', 'type', { ref, text: 'draft-', mode: 'fast' })
+  const secondTab = await call('A', 'tabs', { action: 'new' })
+  await call('A', 'navigate', { tabId: secondTab.activeTabId, url: url + 'reference' })
+  const { text } = await call('A', 'read', {}, 'read')
+  assert.match(text, /716/)
+  await call('A', 'type', { tabId, ref, text: '716', mode: 'human' })
+  assert.equal((await call('A', 'tabs', { action: 'list' })).activeTabId, tabId)
+  await call('A', 'click', { ref: elements.find(el => el.kind === 'button').ref })
+  assert.equal((await call('A', 'eval', { expression: 'out.textContent' }, 'eval')).value, 'draft-716')
+  const shot = await call('A', 'screenshot')
+  assert.equal(Buffer.from(shot.base64, 'base64').readUInt16BE(0), 0xffd8)
+  const second = await open('B')
+  assert.equal(second.pid, first.pid)
+  assert.notEqual(first.owner.windowId, second.owner.windowId)
+  assert.equal(second.snapshot.title, 'Signed in')
+  await assert.rejects(call('B', 'state', { tabId }), /unknown or closed/)
+  await call('A', 'close')
+  await call('B', 'close')
+  assert.equal(first.owner.context.pages().length, 0)
+  await wait(500)
+  const next = await open('C')
+  assert.equal(next.pid, first.pid, 'native idle process must be reused')
+  assert.equal(next.snapshot.title, 'Signed in')
+  assert.equal((await call('C', 'eval', { expression: 'draft.value' }, 'eval')).value, '')
+  assert.equal((await call('C', 'review', { action: 'start' })).native, true)
+  await assert.rejects(call('C', 'navigate', { url }), /review is pending/)
+  console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')
+} finally {
+  fixture.closeAllConnections()
+  fixture.close()
+  await client.dispose()
+  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+}

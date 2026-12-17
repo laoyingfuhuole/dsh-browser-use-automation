@@ -4,7 +4,7 @@ let nextElementRef = 0
 const EVAL_RESULT_MAX_CHARS = 1_000_000
 const READ_MAX_CHARS = 24_000
 
-export function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown }) {
+export function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown, decorate = true }) {
   const refs = new Map()
   const elementRegistryKey = '__dsh_refs_' + randomBytes(16).toString('hex')
   const readCursorKey = randomBytes(32)
@@ -126,6 +126,7 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   // JavaScript 数据字面量，再嵌入脚本文本。不能把 label/selector 等字符串
   // 直接拼作源码，否则引号、反斜杠或换行会改变脚本含义；它不是 HTML 转义。
   async function showCursor(x, y, label) {
+    if (!decorate) return
     cursorShown = true
     await evaluate(`(() => {
       const id = ${JSON.stringify(CURSOR_ID)}
@@ -165,6 +166,7 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   }
 
   async function showRipple(x, y) {
+    if (!decorate) return
     await evaluate(`(() => {
       const host = document.getElementById(${JSON.stringify(CURSOR_ID)})
       if (host === null) return false

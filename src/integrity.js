@@ -14,6 +14,7 @@ const RUNTIME_FILES = new Set([
   'src/playwright-client.js', 'src/playwright-page.js', 'src/playwright-browser.js', 'src/playwright-downloads.js',
   'src/page-actions.js', 'src/page-requests.js', 'src/download-quota.js',
   'src/review.js', 'src/review-ui.js',
+  'src/native-window.js', 'src/window-helper/manifest.json', 'src/window-helper/worker.js',
   'src/core.js', 'src/component.js', 'src/components.json', 'src/prompts.js',
   'src/basic.js', 'src/read.js', 'src/files.js', 'src/requests.js', 'src/eval.js',
 ])

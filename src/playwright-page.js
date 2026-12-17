@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { createPageActions } from './page-actions.js'
 import { createPageRequests } from './page-requests.js'
 import { reviewInput } from './review.js'
+import { ensureMinimized } from './native-window.js'
 
 const loadingInspections = new Set(['state', 'screenshot', 'snapshot', 'read'])
 
@@ -73,6 +74,7 @@ export function createPage(page, conversation, client) {
     enabled: client.capabilities(),
   })
   async function assertInputTab() {
+    if (conversation.host.native) await ensureMinimized(conversation, tab)
     if (conversation.tabs.size < 2) return
     const selected = await conversation.syncNativeSelection()
     assertOperation()
@@ -89,6 +91,7 @@ export function createPage(page, conversation, client) {
     return send(method, params)
   }
   actions = createPageActions({
+    decorate: !client.settings.native,
     id, versionOf: () => version, currentJob: () => active,
     assertLive, assertOperation, whileLive, send: sendAction, beforeKeyDown: assertInputTab,
     cdp: async (method, params = {}) => { assertOperation(); const value = await sendAction(method, params); assertOperation(); return value },
@@ -198,7 +201,7 @@ export function createPage(page, conversation, client) {
       }
     })
     await conversation.host.trackFrames(page, session)
-    if (!client.settings.options.headless) {
+    if (!client.settings.options.headless && !client.settings.native) {
       // Receive real native focus transitions when the user switches tabs.
       await session.send('Emulation.setFocusEmulationEnabled', { enabled: false })
     }
