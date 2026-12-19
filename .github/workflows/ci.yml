@@ -121,7 +121,7 @@ jobs:
           if ('${{ matrix.browser }}' -eq 'Edge') { $env:BROWSER_USE_CHANNEL = 'msedge' }
           node --no-addons scripts/smoke-playwright.mjs consumer/node_modules/dsh-browser-use-automation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --no-addons scripts/smoke-native.mjs consumer/node_modules/dsh-browser-use-automation
+          ./scripts/check-native-focus.ps1 consumer/node_modules/dsh-browser-use-automation
 
   attest-release:
     name: Attest tested release tarball

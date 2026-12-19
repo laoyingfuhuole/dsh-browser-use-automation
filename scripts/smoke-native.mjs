@@ -89,7 +89,7 @@ try {
   await call('A', 'close')
   await call('B', 'close')
   assert.equal(first.owner.context.pages().length, 0)
-  await wait(500)
+  await wait(5000)
   const next = await open('C')
   console.log('Native PID before and after idle', first.pid, next.pid)
   assert.equal(next.pid, first.pid, 'native idle process must be reused')
@@ -116,6 +116,32 @@ try {
   assert.equal(Buffer.from(repeat.base64, 'base64').readUInt16BE(0), 0xffd8)
   assert.equal((await call('C', 'review', { action: 'start' })).native, true)
   await assert.rejects(call('C', 'navigate', { url }), /review is pending/)
+  const review = await call('C', 'review', { action: 'pending' })
+  await call('C', 'review', { action: 'cancel', id: review.id })
+  let previous = next
+  for (const id of ['D', 'E', 'F']) {
+    const old = previous.owner.host
+    await call(previous.owner.id, 'close')
+    assert.equal(old.context.pages().length, 0)
+    await wait(12000)
+    // Wait for shutdown, not just the start of the idle timer callback.
+    assert.ok(old.closing, 'browser must expire after 10 seconds of idle time')
+    await old.closing
+    assert.ok(old.closed)
+    console.log('Idle host exited, reopening', id)
+    const fresh = await open(id)
+    assert.notEqual(fresh.pid, previous.pid)
+    assert.equal(fresh.snapshot.title, 'Signed in')
+    // A late restore can happen after navigate has already succeeded.
+    for (let i = 0; i < 10; i++) {
+      await wait(150)
+      assert.equal((await call(id, 'state')).title, 'Signed in')
+    }
+    await call(id, 'type', { ref: fresh.snapshot.elements.find(el => el.selector === '#draft').ref, text: id, mode: 'fast' })
+    assert.equal((await call(id, 'eval', { expression: 'draft.value' }, 'eval')).value, id)
+    previous = fresh
+  }
+  console.log('PASS: 5 s warm reuse and 3 idle exits with cold reopens, persistent login and input')
   console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')
 } finally {
   fixture.closeAllConnections()
