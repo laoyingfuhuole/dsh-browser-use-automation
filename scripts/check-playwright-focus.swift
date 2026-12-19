@@ -23,7 +23,10 @@ let observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNot
 }
 let smoke = Process()
 smoke.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-smoke.arguments = ["node", "--no-addons", "scripts/smoke-playwright.mjs"] + Array(CommandLine.arguments.dropFirst())
+var arguments = Array(CommandLine.arguments.dropFirst())
+let native = arguments.first == "--native"
+if native { arguments.removeFirst() }
+smoke.arguments = ["node", "--no-addons", native ? "scripts/smoke-native.mjs" : "scripts/smoke-playwright.mjs"] + arguments
 var env = ProcessInfo.processInfo.environment
 env.removeValue(forKey: "BROWSER_USE_HEADLESS") // Verify the actual default.
 env.removeValue(forKey: "BROWSER_USE_WINDOW_MODE")

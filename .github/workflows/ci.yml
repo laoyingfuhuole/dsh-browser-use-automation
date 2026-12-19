@@ -113,7 +113,9 @@ jobs:
           (cd previous && node --input-type=module < ../scripts/smoke-dsh.mjs)
       - name: Exercise all tools and monitor foreground activation
         if: runner.os == 'macOS'
-        run: swift scripts/check-playwright-focus.swift consumer/node_modules/dsh-browser-use-automation
+        run: |
+          swift scripts/check-playwright-focus.swift consumer/node_modules/dsh-browser-use-automation
+          swift scripts/check-playwright-focus.swift --native consumer/node_modules/dsh-browser-use-automation
       - name: Exercise all tools on Windows
         if: runner.os == 'Windows'
         shell: pwsh

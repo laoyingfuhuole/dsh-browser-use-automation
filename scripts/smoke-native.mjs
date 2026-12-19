@@ -48,6 +48,10 @@ try {
     const elapsed = Math.round(performance.now() - start)
     const owner = client.conversations.get(id)
     const session = owner.browserSession
+    const expected = process.env.BROWSER_USE_TEST_EXPECT_CHANNEL
+    if (expected && process.platform === 'win32') {
+      assert.equal(owner.host.native.windowsEdge, expected === 'msedge', 'Windows Edge startup detection')
+    }
     const { bounds } = await session.send('Browser.getWindowBounds', { windowId: owner.windowId })
     const windows = await owner.host.native.worker()
     const state = await windows.evaluate(async windowId => {

@@ -2,19 +2,21 @@
 
 DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动本机浏览器，每个对话拥有自己的窗口和标签页，各对话默认共享网站登录。首次打开页面才启动浏览器，空会话查询标签、请求或下载时无需启动。
 
-## Windows 测试版 1.1.0-rc.1
+## 原生后台窗口测试版 1.1.0-rc.2
 
-本分支提供原生后台窗口和启动优化。测试时请使用对应提交的 GitHub Actions 构建产物 `tested-npm-tarball`，解压 ZIP 后安装其中的 `.tgz`，确认插件版本为 `1.1.0-rc.1`。以下 PowerShell 示例假设安装包在当前目录，使用 DSH 的 `web` 配置。
+本分支提供原生后台窗口和启动优化。从 [GitHub 预发布页](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.1.0-rc.2) 下载 `.tgz`，确认插件版本为 `1.1.0-rc.2`。以下 PowerShell 示例假设安装包在当前目录，使用 DSH 的 `web` 配置。
 
 ```powershell
-dsh plugin --profile web add .\dsh-browser-use-automation-1.1.0-rc.1.tgz
+dsh plugin --profile web add .\dsh-browser-use-automation-1.1.0-rc.2.tgz
 $env:BROWSER_USE_WINDOW_MODE = 'native'
 dsh web
 ```
 
 桌面版请安装到实际使用的 profile，在浏览器核心配置里设置 `windowMode: native` 后重载。已经运行的桌面进程不会继承另一个 PowerShell 窗口中的变量。默认仍是无界面模式。
 
-验收时在其他应用中保持输入焦点，让模型分别在 A、B 两个标签上填表和查资料，再回到 A 等待人工审核。留意首次打开、切换标签时是否闪窗或抢焦点。从任务栏恢复后修改草稿，再次最小化，确认模型能重新读取修改。测试复用时让模型关闭最后一个对话窗口，10 秒内在同一 DSH 实例的新对话打开网页，核对浏览器主进程 PID、登录状态和标签隔离。需要对照 Edge 时可单独设置 `BROWSER_USE_CHANNEL=msedge`。从源码运行 `npm run smoke:native` 可用临时资料和本机测试页检查原生模式。
+验收时在其他应用中保持输入焦点，让模型分别在 A、B 两个标签上填表和查资料，再回到 A 等待人工审核。留意首次打开、切换标签时是否闪窗或抢焦点。从任务栏恢复后修改草稿，再次最小化，确认模型能重新读取修改。
+
+Windows 下可在启动 DSH 前用 `$env:BROWSER_USE_CHANNEL = 'msedge'` 指定 Edge。关闭最后一个对话窗口，等 5 秒后在同一 DSH 实例的新对话打开网页，确认复用进程。再关闭最后一个窗口，等 12 秒让进程退出，重复冷启动三次，核对焦点、登录和输入。从源码运行 `npm run smoke:native` 可用临时资料和本机测试页检查这两种路径。Windows 下运行 `.\scripts\check-native-focus.ps1 .` 还会采样前台进程。
 
 ## 安装和升级
 
@@ -51,6 +53,8 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 原生模式使用插件专用浏览器资料。它通过 Playwright 私有管道加载随包的窗口辅助扩展，使用 Chrome 的标签 API 在不激活整扇窗口的情况下切换标签。扩展没有网站权限、网页注入脚本或对外消息接口。需要浏览器允许通过管道加载本地扩展，受管理设备可能禁用此能力。失败时不会退回到主动弹出窗口。
 
 macOS Chrome、Windows Chrome 和 Edge 的原生模式采用浏览器记住的窗口尺寸，启动时不指定 `width` 和 `height`，以免浏览器覆盖初始最小化状态。插件会先确认窗口已最小化，再访问目标网页。共享进程不会向新对话转交旧标签或未提交的草稿。空进程在保留期间仍占用内存。重置活动对话、退出浏览器或停用核心不会启动新的保留计时。
+
+Windows Edge 在新建窗口时会额外检查约 250 毫秒，确认浏览器和扩展都报告持续最小化且窗口未获焦。若启动期间窗口自行恢复，插件只会对仍带有启动标记的单标签空白窗口尝试一次最小化。无法确认状态时停止打开网页。进入网页后，从任务栏恢复窗口会暂停自动化，插件不会把窗口自动收回。
 
 在 Windows 上，如果最小化启动时网页可用区域过小，插件会暂时为网页提供可操作的渲染尺寸（默认 1400 × 900），从任务栏恢复窗口时改回实际尺寸。网站另开的弹窗和系统对话框仍可能影响前台，Windows 任务栏体验尚待实机验证。需要全程无界面时保留默认模式。
 

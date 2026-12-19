@@ -67,6 +67,13 @@ export class NativeWindows {
 
   async start() {
     if (this.host.context.pages().length) throw new Error('Native browser unexpectedly opened a startup page.')
+    // The first configured channel may not be the browser Playwright launched
+    // (Chrome -> Edge fallback, or an explicit executable). Check once per host.
+    this.windowsEdge = false
+    if (this.host.client.settings.minimizedViewport) {
+      const { userAgent, product } = await this.host.session.send('Browser.getVersion')
+      this.windowsEdge = /\bEdg(?:e)?\//i.test(userAgent + ' ' + product)
+    }
     // The pipe is private to Playwright. Never enable a remote-debugging port.
     try {
       const { id } = await this.host.session.send('Extensions.loadUnpacked', { path: helperPath })
@@ -207,18 +214,62 @@ export class NativeWindows {
     else tab.page.once('close', remove)
   }
 
+  // Edge can restore a new window after its creation callback already reported
+  // "minimized". Only the unclaimed, single-tab startup window may be corrected.
+  // Never run this during navigation, a tool call on an existing page or review.
+  async settleEdgeWindow(worker, page, url, windowId, targetId) {
+    const deadline = performance.now() + 1200
+    let stableSince
+    let corrected = false
+    do {
+      const [actual, state] = await Promise.all([
+        this.host.session.send('Browser.getWindowForTarget', { targetId }),
+        worker.evaluate(async id => {
+          const w = await chrome.windows.get(id, { populate: true })
+          return { state: w.state, focused: w.focused, single: w.tabs?.length === 1 }
+        }, windowId),
+      ])
+      if (page.url() !== url || actual.windowId !== windowId || !state.single) {
+        throw new Error('Native window identity changed during Edge startup')
+      }
+      const current = actual.bounds.windowState
+      if (current === 'minimized' && state.state === 'minimized' && !state.focused) {
+        stableSince ??= performance.now()
+        if (performance.now() - stableSince >= 250) return
+      } else {
+        stableSince = undefined
+        if (![current, state.state].every(s => s === 'normal' || s === 'minimized')) break
+        if (current === 'normal' && !corrected) {
+          corrected = true
+          await this.host.session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } })
+        }
+      }
+      await wait(25)
+    } while (performance.now() < deadline)
+    throw new Error('Edge did not stay minimized. Use Chrome or BROWSER_USE_WINDOW_MODE=headless.')
+  }
+
   async createMinimizedWindow() {
     const worker = await this.worker()
     const url = 'about:blank#' + randomUUID()
     const arrival = this.host.context.waitForEvent('page', { predicate: page => page.url() === url, timeout: 5000 })
     // On macOS, "focused: false" selects a different Chrome show path which
-    // can ignore the minimized state. Do not send focus or position options.
-    const [page, created] = await Promise.all([arrival, worker.evaluate(async url => {
-      const w = await chrome.windows.create({ url, type: 'normal', state: 'minimized' })
+    // can ignore the minimized state. Only request inactive creation on Windows Edge.
+    const [page, created] = await Promise.all([arrival, worker.evaluate(async options => {
+      const w = await chrome.windows.create(options)
       return { id: w.id, state: w.state, focused: w.focused }
-    }, url)])
+    }, { url, type: 'normal', state: 'minimized', ...this.windowsEdge ? { focused: false } : {} })])
     try {
-      if ((await this.host.inspect(page)).windowId !== created.id) throw new Error('Native window identity changed')
+      const { windowId, targetId } = await this.host.inspect(page)
+      if (windowId !== created.id) throw new Error('Native window identity changed')
+      if (this.windowsEdge) {
+        await this.settleEdgeWindow(worker, page, url, windowId, targetId)
+        await page.evaluate(marker => {
+          if (location.href !== marker) throw new Error('Page changed during Edge startup')
+          history.replaceState(null, '', 'about:blank')
+        }, url)
+        return page
+      }
       // The extension callback can precede the OS minimize notification.
       // Wait for the existing window. Never create a second one or force focus.
       let state = created

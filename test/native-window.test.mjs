@@ -222,25 +222,48 @@ test('native capture rejects incomplete or oversized images and detaches diagnos
   }
 })
 
-function windowFixture({ focused = false, actualId = 7 } = {}) {
+function windowFixture({ focused = false, actualId = 7, platform = 'darwin', agent = 'Chrome/159', samples = [] } = {}) {
   const requests = []
+  const corrections = []
+  let sample = {}
+  let reads = 0
   const page = {
-    url: () => requests[0]?.url,
+    url: () => sample.url ?? requests[0]?.url,
     close: async () => { page.closed = true },
-    evaluate: async () => { page.cleared = true },
+    evaluate: async (fn, marker) => runInNewContext('(' + fn.toString() + ')(marker)', {
+      marker, location: { href: page.url() }, history: { replaceState: () => { page.cleared = true } },
+    }),
   }
   const windows = {
-    create: async options => { requests.push(options); return { id: 7, focused, state: 'normal' } },
-    get: async id => { requests.push(id); return { id, state: 'minimized', focused: false } },
+    create: async options => { requests.push(options); return { id: 7, focused, state: samples.length ? 'minimized' : 'normal' } },
+    get: async id => {
+      requests.push(id)
+      return { id, state: sample.extension ?? 'minimized', focused: sample.focused ?? false, tabs: sample.tabs ?? [{}] }
+    },
   }
   const worker = {
     url: () => 'chrome-extension://test/worker.js',
     evaluate: (fn, value) => runInNewContext('(' + fn.toString() + ')(value)', { chrome: { windows }, value }),
   }
-  const context = { serviceWorkers: () => [worker], waitForEvent: async () => page }
-  const native = new NativeWindows({ context, inspect: async () => ({ windowId: actualId }) })
+  const context = { pages: () => [], serviceWorkers: () => [worker], waitForEvent: async () => page }
+  const client = { settings: launchSettings({ windowMode: 'native' }, {}, platform) }
+  const session = {
+    async send(method, args) {
+      if (method === 'Extensions.loadUnpacked') return { id: 'test' }
+      if (method === 'Browser.getVersion') {
+        assert.equal(platform, 'win32')
+        return { userAgent: agent, product: 'Chrome/159' }
+      }
+      if (method === 'Browser.setWindowBounds') { corrections.push(args); return }
+      assert.equal(method, 'Browser.getWindowForTarget')
+      assert.deepEqual(args, { targetId: 'target-7' })
+      sample = samples[reads++] ?? sample
+      return { windowId: sample.id ?? 7, bounds: { windowState: sample.cdp ?? 'minimized' } }
+    },
+  }
+  const native = new NativeWindows({ client, session, context, inspect: async () => ({ windowId: actualId, targetId: 'target-7' }) })
   native.url = worker.url()
-  return { page, native, requests }
+  return { page, native, requests, corrections }
 }
 
 test('Mac window startup confirms minimize after creation without sending focus or geometry', async () => {
@@ -263,6 +286,54 @@ test('an unexpectedly focused or mismatched new window is not used or recreated'
     assert.equal(page.closed, true)
     assert.equal(page.cleared, undefined)
   }
+})
+
+const edge = { platform: 'win32', agent: 'Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0' }
+
+test('Windows Chrome keeps its existing creation path even with Edge configured as fallback', async () => {
+  const { native, requests } = windowFixture({ platform: 'win32' })
+  await native.start()
+  assert.equal(native.windowsEdge, false)
+  await native.createMinimizedWindow()
+  assert.deepEqual(Object.keys(requests[0]).sort(), ['state', 'type', 'url'])
+  assert.equal(requests.length, 2)
+})
+
+test('actual Windows Edge after Chrome fallback corrects a late CDP restore before navigation', async () => {
+  const { native, page, requests, corrections } = windowFixture({
+    ...edge, samples: [{}, { cdp: 'normal' }, { focused: true }, {}],
+  })
+  await native.start()
+  assert.equal(native.windowsEdge, true)
+  assert.equal(await native.createMinimizedWindow(), page)
+  assert.equal(requests[0].focused, false)
+  assert.equal(requests[0].state, 'minimized')
+  assert.ok(requests.length > 4)
+  assert.ok(requests.slice(1).every(id => id === 7))
+  assert.deepEqual(corrections, [{ windowId: 7, bounds: { windowState: 'minimized' } }])
+  assert.equal(page.cleared, true)
+})
+
+test('Edge never minimizes a changed page, moved tab, multi-tab window or maximized window', async () => {
+  for (const changed of [{ url: 'https://example.org/' }, { id: 8 }, { tabs: [{}, {}] }, { cdp: 'maximized' }]) {
+    const { native, page, corrections } = windowFixture({ ...edge, samples: [{}, { cdp: 'normal', ...changed }] })
+    await native.start()
+    await assert.rejects(native.createMinimizedWindow(), /identity changed|did not stay minimized/)
+    assert.deepEqual(corrections, [])
+    assert.equal(page.cleared, undefined)
+    if (changed.url) assert.equal(page.closed, undefined)
+  }
+})
+
+test('Edge startup stops after one failed correction and never hands out a restored page', async () => {
+  const { native, page, corrections } = windowFixture({
+    ...edge, samples: [{}, { cdp: 'normal', extension: 'normal', focused: true }],
+  })
+  await native.start()
+  await assert.rejects(native.createMinimizedWindow(), /did not stay minimized/)
+  assert.equal(corrections.length, 1)
+  assert.equal(page.cleared, undefined)
+  assert.equal(page.closed, true)
 })
 
 function parkedHost() {
