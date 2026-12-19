@@ -279,10 +279,17 @@ export function createPage(page, conversation, client) {
           'Windows did not render the minimized browser screenshot. Use browser_use_snapshot or browser_use_read for this page. For screenshots use headless mode.',
         )), 3000)
         try {
-          const capture = conversation.viewportOverrides?.pending.has(tab)
-            ? conversation.host.native.captureViewport(tab, job.signal)
-            : actions.screenshot()
-          return await untilAborted(capture, job.signal)
+          // A corrected or manually restored window may have a full-size
+          // viewport and still lack a rendered surface after minimizing again.
+          try {
+            return await untilAborted(conversation.host.native.captureViewport(tab, job.signal), job.signal)
+          } catch (error) {
+            job.signal.throwIfAborted()
+            if (conversation.viewportOverrides?.pending.has(tab)) throw error
+            // Only a native-sized viewport can have a real surface to fall back to.
+            assertOperation()
+            return await untilAborted(actions.screenshot(), job.signal)
+          }
         }
         finally { clearTimeout(timer) }
       }

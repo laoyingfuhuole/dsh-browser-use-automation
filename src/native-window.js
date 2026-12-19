@@ -95,7 +95,7 @@ export class NativeWindows {
     if (this.id) await this.host.session.send('Extensions.uninstall', { id: this.id }).catch(() => {})
   }
 
-  // A never-restored Windows window has no presented surface. Replay only a
+  // A minimized Windows window can lack a surface even after a restore. Replay only a
   // complete viewport layer. Never guess at compositing, clipping or z-order.
   async captureViewport(tab, signal) {
     const { page } = tab
@@ -253,12 +253,12 @@ export class NativeWindows {
     const worker = await this.worker()
     const url = 'about:blank#' + randomUUID()
     const arrival = this.host.context.waitForEvent('page', { predicate: page => page.url() === url, timeout: 5000 })
-    // On macOS, "focused: false" selects a different Chrome show path which
-    // can ignore the minimized state. Only request inactive creation on Windows Edge.
-    const [page, created] = await Promise.all([arrival, worker.evaluate(async options => {
-      const w = await chrome.windows.create(options)
+    // "focused: false" selects a different show path on macOS Chrome and
+    // Windows Edge. It can give the window a visible layout before minimizing.
+    const [page, created] = await Promise.all([arrival, worker.evaluate(async url => {
+      const w = await chrome.windows.create({ url, type: 'normal', state: 'minimized' })
       return { id: w.id, state: w.state, focused: w.focused }
-    }, { url, type: 'normal', state: 'minimized', ...this.windowsEdge ? { focused: false } : {} })])
+    }, url)])
     try {
       const { windowId, targetId } = await this.host.inspect(page)
       if (windowId !== created.id) throw new Error('Native window identity changed')

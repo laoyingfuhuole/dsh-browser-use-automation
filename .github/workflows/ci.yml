@@ -124,6 +124,9 @@ jobs:
           node --no-addons scripts/smoke-playwright.mjs consumer/node_modules/dsh-browser-use-automation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/check-native-focus.ps1 consumer/node_modules/dsh-browser-use-automation
+      - name: Simulate a late Edge restore and check manual handoff separately
+        if: runner.os == 'Windows' && matrix.browser == 'Edge'
+        run: node --no-addons scripts/check-native-restore.mjs consumer/node_modules/dsh-browser-use-automation
 
   attest-release:
     name: Attest tested release tarball

@@ -306,7 +306,7 @@ test('actual Windows Edge after Chrome fallback corrects a late CDP restore befo
   await native.start()
   assert.equal(native.windowsEdge, true)
   assert.equal(await native.createMinimizedWindow(), page)
-  assert.equal(requests[0].focused, false)
+  assert.deepEqual(Object.keys(requests[0]).sort(), ['state', 'type', 'url'])
   assert.equal(requests[0].state, 'minimized')
   assert.ok(requests.length > 4)
   assert.ok(requests.slice(1).every(id => id === 7))
