@@ -11,7 +11,7 @@ func observe(_ app: NSRunningApplication?) {
     lastPID = app.processIdentifier
     switches += 1
     let id = app.bundleIdentifier?.lowercased()
-    if id == "com.google.chrome" || id == "com.microsoft.edgemac" {
+    if id == "com.google.chrome" {
         browserActivations += 1
     }
 }
@@ -40,6 +40,6 @@ while smoke.isRunning { sample() }
 let grace = Date(timeIntervalSinceNow: 0.3)
 while Date() < grace { sample() }
 center.removeObserver(observer)
-print("macOS foreground application changes: \(switches), Chrome/Edge activations: \(browserActivations)")
+print("macOS foreground application changes: \(switches), Chrome activations: \(browserActivations)")
 if smoke.terminationStatus != 0 { exit(smoke.terminationStatus) }
 exit(browserActivations == 0 ? 0 : 1)

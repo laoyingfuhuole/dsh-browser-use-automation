@@ -23,28 +23,21 @@ function installPageUI(trackNativeTabs) {
   }
 }
 
-export async function launchSystemBrowser(chromium, { root, channels, options, native }, profileKey) {
-  for (const channel of channels) {
-    const profile = profileKey ? join(root, channel, profileKey) : ''
-    if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
-    try {
-      const launch = options.executablePath ? options : { ...options, channel }
-      return native ? await launchNative(chromium, profile, launch) : await chromium.launchPersistentContext(profile, launch)
-    } catch (cause) {
-      // Only Playwright's channel lookup failure permits a fallback. A launch
-      // crash or locked profile must surface even if a different browser exists.
-      const firstLine = cause.message.split('\n', 1)[0].replace(/^browserType\.launchPersistentContext: /, '')
-      const missing = `Chromium distribution '${channel}' is not found`
-      if (!options.executablePath && (firstLine === missing || firstLine.startsWith(missing + ' at '))) {
-        if (channel !== channels.at(-1)) continue
-        const browser = channels.length > 1 ? 'Google Chrome 或 Microsoft Edge' : channel === 'chrome' ? 'Google Chrome' : 'Microsoft Edge'
-        throw new Error('未找到 ' + browser + '。请安装浏览器，或用 BROWSER_USE_EXECUTABLE_PATH 指定可执行文件的绝对路径。', { cause })
-      }
-      if (options.executablePath) {
-        throw new Error('无法启动 BROWSER_USE_EXECUTABLE_PATH 指定的浏览器。请检查路径和执行权限。' + cause.message, { cause })
-      }
-      throw new Error('Could not start ' + (options.executablePath || channel) + ' for Playwright. Check that the browser is installed and its plugin profile is available. ' + cause.message, { cause })
+export async function launchSystemBrowser(chromium, { root, options, native }, profileKey) {
+  // Never open a different browser's profile, even for custom Chrome installs.
+  const profile = profileKey ? join(root, 'chrome', profileKey) : ''
+  if (profile) mkdirSync(profile, { recursive: true, mode: 0o700 })
+  try {
+    return native ? await launchNative(chromium, profile, options) : await chromium.launchPersistentContext(profile, options)
+  } catch (cause) {
+    if (options.executablePath) {
+      throw new Error('无法启动 BROWSER_USE_EXECUTABLE_PATH 指定的 Google Chrome。请检查路径和执行权限。' + cause.message, { cause })
     }
+    const firstLine = cause.message.split('\n', 1)[0].replace(/^browserType\.launchPersistentContext: /, '')
+    if (/^Chromium distribution 'chrome' is not found(?: at |$)/.test(firstLine)) {
+      throw new Error('未找到 Google Chrome。请安装 Chrome，或用 BROWSER_USE_EXECUTABLE_PATH 指定 Chrome 可执行文件的绝对路径。', { cause })
+    }
+    throw new Error('无法启动 Google Chrome。请检查浏览器是否可运行以及插件专用资料目录是否被占用。' + cause.message, { cause })
   }
 }
 
@@ -80,6 +73,14 @@ export class BrowserHost {
       if (!this.closing) this.onClosed()
     })
     this.session = await context.browser().newBrowserCDPSession()
+    if (options.executablePath) {
+      // A custom path may be a launcher or a renamed binary. Check it once,
+      // before creating a native window or visiting a user URL.
+      const { product, userAgent } = await this.session.send('Browser.getVersion')
+      if (!/^(?:Headless)?Chrome\//.test(product) || /\b(?:Edg|Edge|OPR)\//.test(userAgent)) {
+        throw new Error('BROWSER_USE_EXECUTABLE_PATH 指定的浏览器不受支持。请使用 Google Chrome。')
+      }
+    }
     if (this.client.settings.native) {
       this.native = new NativeWindows(this)
       await this.native.start()

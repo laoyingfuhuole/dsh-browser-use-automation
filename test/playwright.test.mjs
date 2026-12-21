@@ -29,12 +29,12 @@ test('long download names preserve extensions and complete Unicode code points w
   }
 })
 
-test('the only backend is Playwright and browser selection follows platform defaults', () => {
+test('the only backend is Playwright and Chrome is the only default on every platform', () => {
   assert.ok(new BrowserCore().client instanceof PlaywrightClient)
   assert.ok(new BrowserCore({ backend: 'electron' }).client instanceof PlaywrightClient)
-  for (const [platform, channels] of [['darwin', ['chrome']], ['win32', ['chrome', 'msedge']], ['linux', ['chrome']]]) {
+  for (const platform of ['darwin', 'win32', 'linux']) {
     const settings = launchSettings({}, {}, platform)
-    assert.deepEqual(settings.channels, channels)
+    assert.equal(settings.options.channel, 'chrome')
     assert.equal(settings.options.headless, true)
     assert.equal(settings.options.chromiumSandbox, true)
     assert.equal(settings.mode, 'shared')
@@ -70,7 +70,6 @@ function windowsLauncher(t, failures = {}, env = {}, config = {}) {
 }
 
 const missingChrome = new Error("browserType.launchPersistentContext: Chromium distribution 'chrome' is not found at C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\nRun \"npx playwright install chrome\"")
-const missingEdge = new Error("browserType.launchPersistentContext: Chromium distribution 'msedge' is not found")
 
 test('Windows uses installed Chrome first and opens its existing shared profile', async t => {
   const { launch, calls, root } = windowsLauncher(t)
@@ -78,43 +77,53 @@ test('Windows uses installed Chrome first and opens its existing shared profile'
   assert.deepEqual(calls, [{ profile: join(root, 'chrome', 'shared'), channel: 'chrome', executablePath: undefined }])
 })
 
-test('Windows falls back to the Edge profile only when Chrome is missing', async t => {
-  const { launch, calls, root } = windowsLauncher(t, { chrome: missingChrome })
-  assert.equal(await launch('shared'), 'msedge')
-  assert.deepEqual(calls.map(({ profile }) => profile), [join(root, 'chrome', 'shared'), join(root, 'msedge', 'shared')])
-  assert.equal(await launch(''), 'msedge')
-  assert.deepEqual(calls.slice(2).map(({ profile }) => profile), ['', ''])
-})
+for (const windowMode of ['headless', 'visible', 'native']) {
+  test(windowMode + ' fails when Chrome is missing without trying Edge or creating its profile', async t => {
+    const { launch, calls, root } = windowsLauncher(t, { chrome: missingChrome }, {}, { windowMode })
+    for (const key of ['shared', '']) {
+      await assert.rejects(launch(key), error =>
+        error.cause === missingChrome && /Google Chrome.*BROWSER_USE_EXECUTABLE_PATH/.test(error.message))
+    }
+    assert.deepEqual(calls.map(call => call.channel), ['chrome', 'chrome'])
+    assert.equal(existsSync(join(root, 'msedge')), false)
+  })
 
-test('Windows reports both missing browsers and preserves other launch errors', async t => {
-  const both = windowsLauncher(t, { chrome: missingChrome, msedge: missingEdge })
-  await assert.rejects(both.launch(''), /Google Chrome.*Microsoft Edge.*BROWSER_USE_EXECUTABLE_PATH/)
-  assert.deepEqual(both.calls.map(call => call.channel), ['chrome', 'msedge'])
+  test(windowMode + ' rejects non-Chrome channels and executable overrides before launch', () => {
+    for (const [platform, edge] of [['win32', 'msedge.exe'], ['darwin', 'Microsoft Edge'], ['linux', 'microsoft-edge']]) {
+      const config = { windowMode }
+      assert.throws(() => launchSettings({ ...config, channel: 'msedge' }, { BROWSER_USE_CHANNEL: 'chrome' }, platform), /Google Chrome.*BROWSER_USE_CHANNEL/)
+      for (const channel of ['msedge', 'firefox', 'chromium']) {
+        assert.throws(() => launchSettings(config, { BROWSER_USE_CHANNEL: channel }, platform), /Google Chrome/)
+      }
+      const env = { BROWSER_USE_EXECUTABLE_PATH: join(tmpdir(), edge) }
+      assert.throws(() => launchSettings({ ...config, channel: 'chrome' }, env, platform), /BROWSER_USE_EXECUTABLE_PATH.*Google Chrome/)
+    }
+  })
+}
 
-  const locked = new Error("browserType.launchPersistentContext: profile is in use\nChromium distribution 'chrome' is not found")
+test('Windows preserves Chrome startup failures without suggesting a different browser', async t => {
+  const locked = new Error("browserType.launchPersistentContext: profile is in use\\nChromium distribution 'chrome' is not found")
   const chrome = windowsLauncher(t, { chrome: locked })
-  await assert.rejects(chrome.launch(''), error => error.cause === locked)
+  await assert.rejects(chrome.launch(''), error => error.cause === locked && /profile is in use/.test(error.message))
   assert.deepEqual(chrome.calls.map(call => call.channel), ['chrome'])
-
-  const edge = windowsLauncher(t, { chrome: missingChrome, msedge: locked })
-  await assert.rejects(edge.launch(''), error => error.cause === locked && /Could not start msedge/.test(error.message))
 })
 
-test('Windows honors explicit browser choices and keeps the existing executable override profile', async t => {
-  const pinned = windowsLauncher(t, { chrome: missingChrome }, { BROWSER_USE_CHANNEL: 'chrome' })
-  await assert.rejects(pinned.launch(''), error => error.cause === missingChrome)
-  assert.deepEqual(pinned.calls.map(call => call.channel), ['chrome'])
-
-  const edge = windowsLauncher(t, {}, { BROWSER_USE_CHANNEL: 'chrome' }, { channel: 'msedge' })
-  assert.equal(await edge.launch('shared'), 'msedge')
-  assert.deepEqual(edge.calls.map(call => call.profile), [join(edge.root, 'msedge', 'shared')])
-
-  const executablePath = join(tmpdir(), 'custom-browser.exe')
-  for (const [env, namespace] of [[{}, 'msedge'], [{ BROWSER_USE_CHANNEL: 'chrome' }, 'chrome']]) {
+test('custom Chrome locations use Chrome profiles and preserve explicit channel precedence', async t => {
+  for (const [platform, name] of [['darwin', 'Google Chrome'], ['linux', 'google-chrome-stable'], ['win32', 'Chrome.EXE']]) {
+    const executablePath = join(tmpdir(), name)
+    const options = launchSettings({}, { BROWSER_USE_EXECUTABLE_PATH: executablePath }, platform).options
+    assert.equal(options.executablePath, executablePath)
+    assert.equal(options.channel, undefined)
+  }
+  assert.throws(() => launchSettings({}, { BROWSER_USE_EXECUTABLE_PATH: 'chrome.exe' }, 'win32'), /absolute/)
+  const executablePath = join(tmpdir(), 'chrome.exe')
+  for (const env of [{}, { BROWSER_USE_CHANNEL: 'chrome' }]) {
     const custom = windowsLauncher(t, {}, { ...env, BROWSER_USE_EXECUTABLE_PATH: executablePath })
     assert.equal(await custom.launch('shared'), executablePath)
-    assert.deepEqual(custom.calls, [{ profile: join(custom.root, namespace, 'shared'), executablePath, channel: undefined }])
+    assert.deepEqual(custom.calls, [{ profile: join(custom.root, 'chrome', 'shared'), executablePath, channel: undefined }])
   }
+  const pinned = windowsLauncher(t, {}, { BROWSER_USE_CHANNEL: 'msedge' }, { channel: 'chrome' })
+  assert.equal(await pinned.launch('shared'), 'chrome')
 })
 
 test('cold queries and stale tab requests never open a browser or create a profile', async t => {

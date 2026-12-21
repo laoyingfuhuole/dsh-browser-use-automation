@@ -12,6 +12,21 @@ import { pathToFileURL } from 'node:url'
 const root = process.argv[2] ? pathToFileURL(resolve(process.argv[2]) + sep) : new URL('../', import.meta.url)
 const { PlaywrightClient } = await import(new URL('src/playwright-client.js', root))
 if (!['win32', 'darwin'].includes(process.platform)) throw new Error('Run this check on Windows or macOS')
+// Record the process before window creation. A failed first navigation must
+// still count in the foreground sampler, including after an idle restart.
+const { NativeWindows } = await import(new URL('src/native-window.js', root))
+const start = NativeWindows.prototype.start
+const pids = new WeakMap()
+NativeWindows.prototype.start = async function () {
+  const { processInfo } = await this.host.session.send('SystemInfo.getProcessInfo')
+  const pid = processInfo.find(p => p.type === 'browser').id
+  console.log('Native browser PID', pid)
+  pids.set(this.host, pid)
+  const { product, userAgent } = await this.host.session.send('Browser.getVersion')
+  assert.match(product, /^Chrome\//)
+  assert.doesNotMatch(userAgent, /\bEdg(?:e)?\//)
+  return start.call(this)
+}
 const home = mkdtempSync(join(tmpdir(), 'dsh-native-smoke-'))
 const client = new PlaywrightClient({ windowMode: 'native' }, {
   DSH_HOME: home, BROWSER_USE_SESSION_MODE: 'shared',
@@ -48,10 +63,6 @@ try {
     const elapsed = Math.round(performance.now() - start)
     const owner = client.conversations.get(id)
     const session = owner.browserSession
-    const expected = process.env.BROWSER_USE_TEST_EXPECT_CHANNEL
-    if (expected && process.platform === 'win32') {
-      assert.equal(owner.host.native.windowsEdge, expected === 'msedge', 'Windows Edge startup detection')
-    }
     const { bounds } = await session.send('Browser.getWindowBounds', { windowId: owner.windowId })
     const windows = await owner.host.native.worker()
     const state = await windows.evaluate(async windowId => {
@@ -60,8 +71,8 @@ try {
     }, owner.windowId)
     assert.equal(bounds.windowState, 'minimized')
     assert.deepEqual(state, { state: 'minimized', focused: false })
-    const { processInfo } = await session.send('SystemInfo.getProcessInfo')
-    const pid = processInfo.find(p => p.type === 'browser').id
+    const pid = pids.get(owner.host)
+    assert.ok(pid)
     console.log('Native', id, owner.context.browser().version(), 'PID', pid, 'window', owner.windowId, 'open', elapsed, 'ms')
     const dimensions = await owner.active.page.evaluate(() => [innerWidth, innerHeight])
     console.log('Working native viewport', dimensions)
@@ -148,6 +159,7 @@ try {
   console.log('PASS: 5 s warm reuse and 3 idle exits with cold reopens, persistent login and input')
   console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')
 } finally {
+  NativeWindows.prototype.start = start
   fixture.closeAllConnections()
   fixture.close()
   await client.dispose()

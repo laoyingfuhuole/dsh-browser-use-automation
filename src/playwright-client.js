@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import definitions from './components.json' with { type: 'json' }
 import { BrowserHost } from './playwright-browser.js'
 import { DownloadStore } from './playwright-downloads.js'
@@ -15,12 +15,18 @@ function absolute(name, value) {
 }
 
 export function launchSettings(config = {}, env = process.env, platform = process.platform) {
-  const requestedChannel = config.channel ?? env.BROWSER_USE_CHANNEL
+  const channel = config.channel ?? env.BROWSER_USE_CHANNEL ?? 'chrome'
+  if (channel !== 'chrome') {
+    throw new Error('仅支持 Google Chrome。请将核心配置 channel 或 BROWSER_USE_CHANNEL 改为 chrome，或移除该设置后重新加载插件。')
+  }
   const executablePath = env.BROWSER_USE_EXECUTABLE_PATH
-  // A Windows executable override without a channel historically used the msedge profile.
-  const channel = requestedChannel ?? (platform === 'win32' && executablePath ? 'msedge' : 'chrome')
-  if (!['chrome', 'msedge'].includes(channel)) throw new Error('browser channel must be chrome or msedge')
-  if (executablePath !== undefined) absolute('BROWSER_USE_EXECUTABLE_PATH', executablePath)
+  if (executablePath !== undefined) {
+    const name = basename(absolute('BROWSER_USE_EXECUTABLE_PATH', executablePath))
+    const chrome = platform === 'win32' ? /^chrome\.exe$/i
+      : platform === 'darwin' ? /^Google Chrome(?: Beta| Dev| Canary| for Testing)?$/
+        : /^(?:chrome|google-chrome(?:-stable|-beta|-unstable)?)$/
+    if (!chrome.test(name)) throw new Error('BROWSER_USE_EXECUTABLE_PATH 仅支持 Google Chrome 的可执行文件。请检查路径或移除此设置。')
+  }
   const windowMode = config.windowMode ?? env.BROWSER_USE_WINDOW_MODE
   if (windowMode !== undefined && !['headless', 'visible', 'native'].includes(windowMode)) {
     throw new Error('BROWSER_USE_WINDOW_MODE must be headless, visible or native')
@@ -33,22 +39,20 @@ export function launchSettings(config = {}, env = process.env, platform = proces
   const home = join(env.DSH_HOME || join(homedir(), '.dsh'), 'browser-use')
   const mode = env.BROWSER_USE_SESSION_MODE ?? 'shared'
   if (!['shared', 'conversation', 'isolated'].includes(mode)) throw new Error('Playwright session mode must be shared, conversation or isolated.')
-  const directMinimize = windowMode === 'native' && (platform === 'win32' || (platform === 'darwin' && channel === 'chrome'))
+  const directMinimize = windowMode === 'native' && (platform === 'win32' || platform === 'darwin')
   const idleMs = directMinimize && mode === 'shared' ? Number(env.BROWSER_USE_NATIVE_IDLE_MS ?? 10_000) : 0
   if (!Number.isSafeInteger(idleMs) || idleMs < 0 || idleMs > 2_147_483_647) {
     throw new Error('BROWSER_USE_NATIVE_IDLE_MS must be an integer from 0 to 2147483647')
   }
   return {
     root: join(absolute('browser profile root', env.BROWSER_USE_USER_DATA_DIR ?? home), 'playwright'),
-    channels: platform === 'win32' && requestedChannel === undefined && executablePath === undefined
-      ? ['chrome', 'msedge'] : [channel],
     downloadDir: env.BROWSER_USE_DOWNLOAD_DIR ?? join(home, 'downloads'),
     mode,
     native: windowMode === 'native',
     directMinimize, idleMs,
     minimizedViewport: directMinimize && platform === 'win32' ? { width, height } : undefined,
     options: {
-      ...(executablePath ? { executablePath } : {}), headless, chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : { channel: 'chrome' }), headless, chromiumSandbox: true,
       viewport: headless ? { width, height } : null,
       // Explicit geometry can override the browser's initial minimized state.
       args: directMinimize ? [] : ['--window-size=' + width + ',' + height],

@@ -1,22 +1,12 @@
 # dsh-browser-use-automation
 
-DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动本机浏览器，每个对话拥有自己的窗口和标签页，各对话默认共享网站登录。首次打开页面才启动浏览器，空会话查询标签、请求或下载时无需启动。
+DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动本机 Google Chrome，每个对话拥有自己的窗口和标签页，各对话默认共享网站登录。首次打开页面才启动浏览器，空会话查询标签、请求或下载时无需启动。
 
-## 原生后台窗口测试版 1.1.0-rc.2
+## 1.1.0 升级说明
 
-本分支提供原生后台窗口和启动优化。从 [GitHub 预发布页](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/tag/v1.1.0-rc.2) 下载 `.tgz`，确认插件版本为 `1.1.0-rc.2`。以下 PowerShell 示例假设安装包在当前目录，使用 DSH 的 `web` 配置。
-
-```powershell
-dsh plugin --profile web add .\dsh-browser-use-automation-1.1.0-rc.2.tgz
-$env:BROWSER_USE_WINDOW_MODE = 'native'
-dsh web
-```
-
-桌面版请安装到实际使用的 profile，在浏览器核心配置里设置 `windowMode: native` 后重载。已经运行的桌面进程不会继承另一个 PowerShell 窗口中的变量。默认仍是无界面模式。
-
-验收时在其他应用中保持输入焦点，让模型分别在 A、B 两个标签上填表和查资料，再回到 A 等待人工审核。留意首次打开、切换标签时是否闪窗或抢焦点。从任务栏恢复后修改草稿，再次最小化，确认模型能重新读取修改。
-
-Windows 下可在启动 DSH 前用 `$env:BROWSER_USE_CHANNEL = 'msedge'` 指定 Edge。关闭最后一个对话窗口，等 5 秒后在同一 DSH 实例的新对话打开网页，确认复用进程。再关闭最后一个窗口，等 12 秒让进程退出，重复冷启动三次，核对焦点、登录和输入。从源码运行 `npm run smoke:native` 可用临时资料和本机测试页检查这两种路径。Windows 下运行 `.\scripts\check-native-focus.ps1 .` 还会采样前台进程。
+- **所有窗口模式都只支持 Google Chrome。** Windows 找不到 Chrome 时会提示安装，不再自动切换到 Edge。原来指定了 `msedge` 的用户，请移除核心配置 `channel` 或环境变量 `BROWSER_USE_CHANNEL`，或将它改成 `chrome` 后重载。自定义浏览器路径也请改为 Chrome。
+- 已有的 Chrome 专用资料可以继续使用。插件不会读取、迁移或删除旧的 `playwright/msedge` 资料。曾用 Edge 登录或在 Windows 上只设置过自定义浏览器路径的用户，可能需要在 Chrome 里重新登录一次。
+- 默认仍在无界面模式下工作。想从程序坞或任务栏接手原网页，可启用实验性原生后台窗口。共享模式下通过工具关闭最后一个窗口后，浏览器进程默认保留 10 秒，方便下一次启动。
 
 ## 安装和升级
 
@@ -24,23 +14,23 @@ Windows 下可在启动 DSH 前用 `$env:BROWSER_USE_CHANNEL = 'msedge'` 指定 
 
 插件支持从 DSH 0.1.1-rc.2 到 0.3 系列的宿主，最低需要 Node.js 22.19。使用 CLI 时还要满足宿主的 Node.js 要求，例如 DSH 0.3.0-rc.3 需要 `^24.22.3 || >=26.13.1`。桌面版自带运行环境。
 
-macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅在标准安装位置找不到 Chrome 时尝试 Microsoft Edge。Chrome 已安装但启动失败时，工具会报告具体原因。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
+安装前请确认本机已有 [Google Chrome](https://www.google.com/chrome/)。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
 
-**从 0.9.0 升级**前请结束正在运行的网页任务。升级后第一次访问需要账号的网站，请在插件专用的 Chrome 或 Edge 资料中登录一次，之后新对话可复用。旧 Electron 登录资料、下载的运行时都保留在磁盘原处。需要原版 Dock 窗口或通知、剪贴板逐次授权时，可从原包切回 0.9.0 并重载。旧的 `ELECTRON_PATH` 和 `BROWSER_USE_BACKEND` 配置在 1.0 中不再参与浏览器选择。[0.9.0 说明](https://github.com/laoyingfuhuole/dsh-browser-use-automation/blob/v0.9.0/README.md)
+**从 0.9.0 升级**前请结束正在运行的网页任务。升级后第一次访问需要账号的网站，请在插件专用的 Chrome 资料中登录一次，之后新对话可复用。旧 Electron 登录资料、下载的运行时都保留在磁盘原处。需要原版 Dock 窗口或通知、剪贴板逐次授权时，可从原包切回 0.9.0 并重载。旧的 `ELECTRON_PATH` 和 `BROWSER_USE_BACKEND` 配置在 1.0 中不再参与浏览器选择。[0.9.0 说明](https://github.com/laoyingfuhuole/dsh-browser-use-automation/blob/v0.9.0/README.md)
 
 ## 浏览器、窗口与登录
 
 | 配置 | 行为 |
 | --- | --- |
 | 默认 | 无界面运行。每个对话首次操作时分配独立窗口，窗口内可开多个标签。默认共用持久登录资料，退出账号会影响使用同一资料的对话。 |
-| `BROWSER_USE_WINDOW_MODE=native` | 实验性原生后台窗口。macOS Chrome、Windows Chrome 和 Edge 直接创建最小化窗口，可从程序坞或任务栏恢复。也可在核心组件设置 `windowMode: native`。 |
-| `BROWSER_USE_NATIVE_IDLE_MS` | 在上述浏览器的原生模式下共享登录时生效。工具关闭最后一扇窗口后，空进程默认保留 10000 毫秒，供同一 DSH 实例中的下一次访问复用。设为 0 可立即退出。 |
+| `BROWSER_USE_WINDOW_MODE=native` | 实验性原生后台窗口。macOS 和 Windows 上的 Chrome 直接创建最小化窗口，可从程序坞或任务栏恢复。也可在核心组件设置 `windowMode: native`。 |
+| `BROWSER_USE_NATIVE_IDLE_MS` | 在原生模式下共享登录时生效。工具关闭最后一扇窗口后，空进程默认保留 10000 毫秒，供同一 DSH 实例中的下一次访问复用。设为 0 可立即退出。 |
 | `BROWSER_USE_HEADLESS=0` | 使用原生可见窗口、地址栏和标签栏，适合手动或扫码登录。也可在核心组件配置 `headless: false`。可见模式启动窗口或切换标签时可能切到前台。 |
-| `BROWSER_USE_CHANNEL=chrome` 或 `msedge` | 固定使用指定浏览器。Chrome 和 Edge 各自保存登录。此前在 Windows 使用 Edge 登录的用户可指定 `msedge` 继续使用原资料。 |
-| `BROWSER_USE_EXECUTABLE_PATH` | 指定非标准安装的浏览器可执行文件绝对路径。Windows 单独指定路径时沿用旧版实验分支的 `msedge` 资料目录。 |
+| `BROWSER_USE_CHANNEL=chrome` | 默认值，通常无需设置。核心组件的 `channel` 配置优先。 |
+| `BROWSER_USE_EXECUTABLE_PATH` | 指定非标准安装的 Chrome 可执行文件绝对路径。Windows 使用 `chrome.exe`，macOS 使用应用包内的 `Contents/MacOS/Google Chrome`。 |
 | `BROWSER_USE_SESSION_MODE` | `shared` 默认共享登录，`conversation` 按对话持久保存登录，`isolated` 每个对话使用临时资料，关闭或重置时清除。 |
 
-在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/<channel>/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。
+在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/chrome/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。
 
 ## 从程序坞或任务栏接手原生窗口（实验性）
 
@@ -52,9 +42,9 @@ macOS 默认使用已安装的 Google Chrome。Windows 优先使用 Chrome，仅
 
 原生模式使用插件专用浏览器资料。它通过 Playwright 私有管道加载随包的窗口辅助扩展，使用 Chrome 的标签 API 在不激活整扇窗口的情况下切换标签。扩展没有网站权限、网页注入脚本或对外消息接口。需要浏览器允许通过管道加载本地扩展，受管理设备可能禁用此能力。失败时不会退回到主动弹出窗口。
 
-macOS Chrome、Windows Chrome 和 Edge 的原生模式采用浏览器记住的窗口尺寸，启动时不指定 `width` 和 `height`，以免浏览器覆盖初始最小化状态。插件会先确认窗口已最小化，再访问目标网页。共享进程不会向新对话转交旧标签或未提交的草稿。空进程在保留期间仍占用内存。重置活动对话、退出浏览器或停用核心不会启动新的保留计时。
+在 macOS 和 Windows 上，原生模式沿用 Chrome 记住的窗口尺寸，启动时不指定 `width` 和 `height`，以免浏览器覆盖初始最小化状态。插件会先确认窗口已最小化，再访问目标网页。共享进程不会向新对话转交旧标签或未提交的草稿。空进程在保留期间仍占用内存。重置活动对话、退出浏览器或停用核心不会启动新的保留计时。
 
-Windows Edge 在新建窗口时会额外检查约 250 毫秒，确认浏览器和扩展都报告持续最小化且窗口未获焦。若启动期间窗口自行恢复，插件只会对仍带有启动标记的单标签空白窗口尝试一次最小化。无法确认状态时停止打开网页。进入网页后，从任务栏恢复窗口会暂停自动化，插件不会把窗口自动收回。
+进入网页后，从程序坞或任务栏恢复窗口会暂停自动化，插件不会把窗口自动收回。
 
 在 Windows 上，如果最小化启动时网页可用区域过小，插件会暂时为网页提供可操作的渲染尺寸（默认 1400 × 900），从任务栏恢复窗口时改回实际尺寸。网站另开的弹窗和系统对话框仍可能影响前台，Windows 任务栏体验尚待实机验证。需要全程无界面时保留默认模式。
 
@@ -144,9 +134,9 @@ npm run check:release
 npm run smoke:playwright
 ```
 
-本地冒烟测试使用临时资料和本机 HTTP 页面。macOS 可运行 `swift scripts/check-playwright-focus.swift` 同时监测前台激活。两个脚本都支持传入已安装插件的目录，验证实际交付的包。脚本需要宿主的 DSH peer 依赖。
+本地冒烟测试使用临时资料和本机 HTTP 页面。运行 `npm run smoke:native` 可验证原生模式的标签切换、输入、审核、5 秒热重开和三次空闲退出后的冷启动。Windows 可用 `.\scripts\check-native-focus.ps1 .` 运行同一测试并监测前台进程。macOS 可运行 `swift scripts/check-playwright-focus.swift` 同时监测前台激活。两个脚本都支持传入已安装插件的目录，验证实际交付的包。脚本需要宿主的 DSH peer 依赖。
 
-修改发布文件后执行 `npm run prepare:release`，将完整性清单随代码提交。CI 只打包一次，随后在 macOS Chrome、Windows Chrome 和 Windows Edge 安装同一个 tarball，验证全部 25 个工具。Windows 实机验收时请用此包检查共享登录、双窗口并行输入、下载归属和后台焦点。
+修改发布文件后执行 `npm run prepare:release`，将完整性清单随代码提交。CI 只打包一次，随后在 macOS 和 Windows 安装同一个 tarball，使用 Chrome 验证全部 25 个工具。Windows 实机验收时请用此包检查共享登录、双窗口并行输入、下载归属和后台焦点。
 
 发布正式版时，先将代码、版本号和完整性清单合并至 `main`，再打与版本号对应的 `vX.Y.Z` 标签。下载通过标签 CI 的 `tested-npm-tarball`。用同一个 `.tgz` 创建 GitHub Release 附件并执行 `npm publish <文件.tgz> --tag latest`。发布后检查 npm 的 `latest`、比较两份公开安装包的 SHA-256，再从原 dshmarket 条目验证升级。可用 `gh attestation verify <文件.tgz> --repo laoyingfuhuole/dsh-browser-use-automation` 核验标签构建来源。
 

@@ -1,5 +1,5 @@
 export const corePrompt = [
-  'The browser_use tools control a dedicated Chrome or Edge profile through Playwright. Each conversation owns its own window and tabs.',
+  'The browser_use tools control a dedicated Google Chrome profile through Playwright. Each conversation owns its own window and tabs.',
   'The default browser is headless. When the user explicitly configures visible mode, its native address bar and tabs are available.',
   'A page tool with tabId selects that browser tab before acting and leaves it selected. Without tabId it uses the selected tab. To fill A using information from B, read B with its tabId, then type with A’s tabId and A’s snapshot ref. No separate select call is required.',
   'Conversations share persistent website login by default. Closing or resetting a conversation closes only its own pages. Separate persistent or temporary profiles are configurable. Browser permissions are denied.',

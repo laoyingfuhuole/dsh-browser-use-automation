@@ -37,13 +37,14 @@ $sampler = [NativeFocusSampler]::new()
 $browserIds = [System.Collections.Generic.HashSet[uint32]]::new()
 try {
     & node --no-addons (Join-Path $PSScriptRoot 'smoke-native.mjs') $PluginDirectory | ForEach-Object {
-        if ($_ -match '^Native [A-F] [0-9.]+ PID (\d+) window ') { [void]$browserIds.Add([uint32]$Matches[1]) }
+        if ($_ -match '^Native browser PID (\d+)$') { [void]$browserIds.Add([uint32]$Matches[1]) }
         Write-Output $_
     }
     $exitCode = $LASTEXITCODE
 } finally {
     $sampler.Stop()
 }
+if ($browserIds.Count -eq 0) { throw 'No test browser PID recorded. Focus monitoring is inconclusive.' }
 $browserIds.IntersectWith($sampler.Seen)
 Write-Output "Foreground samples $($sampler.Samples), test browser PIDs seen in foreground $($browserIds.Count)"
 if ($browserIds.Count -ne 0) { throw 'A native browser took foreground focus during automation.' }

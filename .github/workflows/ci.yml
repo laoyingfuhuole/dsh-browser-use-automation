@@ -67,22 +67,14 @@ jobs:
           if-no-files-found: error
 
   packed-playwright:
-    name: Packed plugin / ${{ matrix.os }} / ${{ matrix.browser }}
+    name: Packed plugin / ${{ matrix.os }} / Chrome
     needs: package
     runs-on: ${{ matrix.os }}
-    env:
-      BROWSER_USE_TEST_EXPECT_CHANNEL: ${{ matrix.browser == 'Edge' && 'msedge' || 'chrome' }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            browser: default Chrome
-          - os: windows-latest
-            browser: default Chrome
-          - os: windows-latest
-            browser: Edge
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -120,12 +112,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if ('${{ matrix.browser }}' -eq 'Edge') { $env:BROWSER_USE_CHANNEL = 'msedge' }
           node --no-addons scripts/smoke-playwright.mjs consumer/node_modules/dsh-browser-use-automation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/check-native-focus.ps1 consumer/node_modules/dsh-browser-use-automation
-      - name: Simulate a late Edge restore and check manual handoff separately
-        if: runner.os == 'Windows' && matrix.browser == 'Edge'
+      - name: Check Chrome manual handoff and screenshots after minimizing again
+        if: runner.os == 'Windows'
         run: node --no-addons scripts/check-native-restore.mjs consumer/node_modules/dsh-browser-use-automation
 
   attest-release:

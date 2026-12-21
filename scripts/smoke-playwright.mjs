@@ -455,12 +455,8 @@ try {
   const recovered = await poll(async () => (await call('downloads', {}, 'bad-directory')).downloads.find(d => d.state === 'completed'))
   rmSync(recovered.path)
   await call('close', {}, 'bad-directory')
-  const expectedChannel = process.env.BROWSER_USE_TEST_EXPECT_CHANNEL
-  if (expectedChannel) {
-    // Closing the last window flushes Local State only in the selected browser's profile.
-    const state = join(directory, 'playwright', expectedChannel, 'shared', 'Local State')
-    assert.ok(JSON.parse(readFileSync(state, 'utf8')).profile, 'expected a saved ' + expectedChannel + ' profile')
-  }
+  const state = join(directory, 'playwright', 'chrome', 'shared', 'Local State')
+  assert.ok(JSON.parse(readFileSync(state, 'utf8')).profile, 'expected a saved Chrome profile')
   assert.equal(registry.size, 25)
   assert.deepEqual((await call('tabs', { action: 'list' })).tabs, [])
   const start = performance.now()

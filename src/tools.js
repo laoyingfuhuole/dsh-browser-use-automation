@@ -211,7 +211,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(defineTool({
     name: 'browser_use_review',
-    description: 'Only on explicit human request, hand off an existing page. Stop BEFORE submission. For native=true ask the user to restore the minimized Chrome or Edge window, then minimize it after review. Otherwise give only this user the private one-use localhost link. Never visit or share it elsewhere. Stop and wait. Ending review grants no approval. Cancel only on user request via DSH confirmation.',
+    description: 'Only on explicit human request, hand off an existing page. Stop BEFORE submission. For native=true ask the user to restore the minimized Chrome window, then minimize it after review. Otherwise give only this user the private one-use localhost link. Never visit or share it elsewhere. Stop and wait. Ending review grants no approval. Cancel only on user request via DSH confirmation.',
     parameters: {
       action: { type: 'string', enum: ['start', 'cancel'], description: 'Default start. Cancel revokes the current review without submitting or closing the page.' },
       tabId: { type: 'string', description: 'Existing tab to review, defaults to the selected tab.' },
