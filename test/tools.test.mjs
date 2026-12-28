@@ -5,6 +5,7 @@ import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PlaywrightClient } from '../src/playwright-client.js'
+import { BrowserCore } from '../src/core.js'
 import { pageHarness } from './helpers/page-harness.mjs'
 import { createPageRequests } from '../src/page-requests.js'
 import { componentPrompts } from '../src/prompts.js'
@@ -26,7 +27,7 @@ function assertOutput(schema, value) {
   }
 }
 
-async function fixture(t, { failAt, ask } = {}) {
+async function fixture(t, { failAt, ask, onDispose } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'browser-use-tools-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const definitions = new Map()
@@ -36,7 +37,7 @@ async function fixture(t, { failAt, ask } = {}) {
   const url = new URL('../src/tools.js', import.meta.url)
   const module = new vm.SourceTextModule(readFileSync(url, 'utf8'), { context, identifier: url.href })
   await module.link(async specifier => {
-    const exports = specifier === '@deepseek-ai/dsh-tools' ? { defineTool: value => value } : await import(specifier)
+    const exports = specifier === '@deepseek-ai/dsh-tools' ? { defineTool: value => value } : await import(new URL(specifier, url))
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value)
     }, { context })
@@ -45,7 +46,10 @@ async function fixture(t, { failAt, ask } = {}) {
   const register = options => module.namespace.registerTools({ get: name => name === 'userQuestions' && ask ? { ask } : undefined, tools: { register(definition) {
     if (definition.name === failAt) throw new Error('fixture registration failed')
     definitions.set(definition.name, definition)
-    return () => definitions.delete(definition.name)
+    return () => {
+      onDispose?.(definition.name)
+      definitions.delete(definition.name)
+    }
   } } }, client, { screenshotDir: directory }, options)
   const exec = { agent: { id: 'trusted-chat' }, signal: new AbortController().signal }
   return { definitions, calls, client, register, exec, directory, module }
@@ -64,6 +68,44 @@ test('all tools register once with executable schemas and renderers', async t =>
   }
 })
 
+test('cold calls keep the full tool deadline through the client, warm calls and cancellation stay bounded', async t => {
+  const h = await fixture(t)
+  const client = new PlaywrightClient({}, {})
+  client.configureComponents(['basic'])
+  const conversation = {
+    lifetime: new AbortController(), ready: Promise.resolve(), assertAutomatable() {},
+    async runPage(op, args, signal) { return { op, signal } },
+  }
+  h.client.isReady = id => client.isReady(id)
+  const lease = new BrowserCore({}, client).mount('basic')
+  client.conversations.set(h.exec.agent.id, conversation)
+  h.client.call = lease.call
+  h.register({ signal: new AbortController().signal })
+  const open = h.definitions.get('browser_use_open')
+  assert.equal(open.timeoutMs, 90000)
+  const timers = []
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const timer = new AbortController()
+    timers.push({ ms, timer })
+    return timer.signal
+  })
+  const cold = await open.execute({ url: 'https://example.test' }, h.exec)
+  assert.equal(cold.op, 'navigate')
+  assert.deepEqual(timers.map(t => t.ms), [90000])
+  conversation.context = {}
+  const warm = await open.execute({ url: 'https://example.test' }, h.exec)
+  assert.deepEqual(timers.map(t => t.ms), [90000, 60000])
+  timers[1].timer.abort()
+  assert.equal(warm.signal.aborted, true)
+  assert.equal(cold.signal.aborted, false)
+  timers[0].timer.abort()
+  assert.equal(cold.signal.aborted, true)
+  const external = new AbortController()
+  const cancelled = await open.execute({ url: 'https://example.test/' }, { ...h.exec, signal: external.signal })
+  external.abort(new Error('caller stopped'))
+  assert.throws(() => cancelled.signal.throwIfAborted(), /caller stopped/)
+})
+
 test('tools trust exec.agent.id, forward cancellation and reject missing identity before dispatch', async t => {
   const h = await fixture(t)
   h.register()
@@ -76,6 +118,16 @@ test('tools trust exec.agent.id, forward cancellation and reject missing identit
     await assert.rejects(open.execute({ url: 'https://example.test/' }, exec), /exec.agent.id/)
   }
   assert.equal(h.calls.length, 1)
+})
+
+test('a pending script is visible in both structured state and model-facing text', async t => {
+  const h = await fixture(t)
+  h.register()
+  const state = h.definitions.get('browser_use_state')
+  const value = { title: 'Draft', url: 'https://example.test', bodyText: 'stale', readyState: 'complete' }
+  assertOutput(state.output.schema, { ...value, scriptPending: true })
+  assert.match(state.output.render({}, { ...value, scriptPending: true })[0].text, /^SCRIPT_PENDING:.*Do not repeat/)
+  assert.doesNotMatch(state.output.render({}, value)[0].text, /SCRIPT_PENDING/)
 })
 
 test('review links are scoped to the trusted conversation and cancellation requires an explicit answer', async t => {
@@ -208,6 +260,53 @@ test('model-facing input guidance describes replacing selected text and counts d
   }
 })
 
+test('open advertises and forwards supported URL schemes and rejects invalid inputs before dispatch', async t => {
+  const h = await fixture(t)
+  h.register()
+  const open = h.definitions.get('browser_use_open')
+  for (const description of [open.description, open.parameters.url.description]) assert.match(description, /data:/)
+  for (const url of ['', 'foo.html', 'file:///tmp/test', 'javascript:void(0)', null]) {
+    await assert.rejects(open.execute({ url }, h.exec), /absolute|unsupported URL protocol/)
+  }
+  assert.equal(h.calls.length, 0)
+  for (const url of ['https://example.test/', 'http://example.test/', 'data:text/html,<title>ok</title>']) {
+    await open.execute({ url }, h.exec)
+    assert.equal(h.calls.at(-1).payload.url, url)
+  }
+})
+
+test('wait accepts omitted conditions, rejects blank conditions and preserves meaningful whitespace', async t => {
+  const h = await fixture(t)
+  h.register()
+  const wait = h.definitions.get('browser_use_wait')
+  for (const key of ['url', 'selector', 'text']) {
+    assert.match(wait.parameters[key].description, /non-empty/i)
+    for (const value of ['', '  \n\t', null, 123]) {
+      await assert.rejects(wait.execute({ text: 'real', [key]: value }, h.exec), new RegExp('wait ' + key + ' must be'))
+    }
+  }
+  assert.equal(h.calls.length, 0)
+  await wait.execute({}, h.exec)
+  assert.deepEqual({ ...h.calls[0].payload }, { conversationId: 'trusted-chat' })
+  const args = { url: 'https:', text: ' x ', selector: '  body ', timeoutMs: 250 }
+  await wait.execute({ ...args, unrelated: true }, h.exec)
+  assert.deepEqual({ ...h.calls[1].payload }, { ...args, conversationId: 'trusted-chat' })
+})
+
+test('scroll documents effective defaults and rejects zero movement before dispatch', async t => {
+  const h = await fixture(t)
+  h.register()
+  const scroll = h.definitions.get('browser_use_scroll')
+  assert.match(scroll.description, /cannot both be zero/)
+  for (const args of [{ deltaY: 0 }, { deltaX: 0, deltaY: 0 }, { deltaX: 10001 }, { deltaY: 0.5 }]) {
+    await assert.rejects(scroll.execute(args, h.exec), /scroll deltaX/)
+  }
+  assert.equal(h.calls.length, 0)
+  await scroll.execute({}, h.exec)
+  await scroll.execute({ deltaX: 250, deltaY: 0 }, h.exec)
+  assert.deepEqual(h.calls.map(({ payload }) => [payload.deltaX, payload.deltaY]), [[0, 600], [250, 0]])
+})
+
 test('scroll and key tools expose constrained actions and preserve conversation routing', async t => {
   const h = await fixture(t)
   h.register()
@@ -295,6 +394,46 @@ test('registration errors include the tool name and stop subsequent registration
   const h = await fixture(t, { failAt: 'browser_use_click' })
   assert.throws(h.register, /could not register browser_use_click.*fixture registration failed/)
   assert.deepEqual([...h.definitions.keys()], [], 'partial group registrations must roll back')
+})
+
+test('tool unload attempts every disposer in reverse order once and reports all failures', async t => {
+  const calls = []
+  const failures = new Set(['browser_use_read', 'browser_use_open'])
+  const h = await fixture(t, { onDispose(name) {
+    calls.push(name)
+    if (failures.has(name)) throw new Error('broken ' + name)
+  } })
+  const remove = h.register()
+  const order = [...h.definitions.keys()].reverse()
+  assert.throws(remove, error => {
+    assert.equal(error.name, 'AggregateError')
+    assert.deepEqual(Array.from(error.errors, e => e.cause.message), order.filter(n => failures.has(n)).map(n => 'broken ' + n))
+    assert.match(error.message, /browser_use_read/)
+    assert.match(error.message, /browser_use_open/)
+    return true
+  })
+  remove()
+  assert.deepEqual(calls, order)
+  assert.deepEqual(new Set(h.definitions.keys()), failures)
+})
+
+test('failed registration preserves the cause and completes rollback after a disposer throws', async t => {
+  const calls = []
+  const cleanupFailure = new Error('broken rollback')
+  const h = await fixture(t, { failAt: 'browser_use_click', onDispose(name) {
+    calls.push(name)
+    if (name === 'browser_use_open') throw cleanupFailure
+  } })
+  assert.throws(h.register, error => {
+    assert.equal(error.name, 'AggregateError')
+    assert.match(error.message, /could not register browser_use_click.*browser_use_open/)
+    assert.equal(error.cause.message, 'fixture registration failed')
+    assert.equal(error.errors[0].cause, error.cause)
+    assert.equal(error.errors[1].cause, cleanupFailure)
+    return true
+  })
+  assert.deepEqual(calls, ['browser_use_snapshot', 'browser_use_open', 'browser_use_review', 'browser_use_tabs'])
+  assert.deepEqual([...h.definitions.keys()], ['browser_use_open'])
 })
 
 test('component-scoped registration exposes only its tools and unload removes them', async t => {

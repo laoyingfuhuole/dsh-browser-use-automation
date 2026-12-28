@@ -37,6 +37,11 @@ const server = createServer((req, res) => {
     return res.end('<title>' + (signedIn ? 'Signed in' : 'Guest') + '</title><input id="draft">')
   }
   if (req.url === '/slow-asset') { slowAsset = res; return }
+  if (req.url === '/no-response' || req.url === '/stuck-image') return
+  if (req.url === '/stuck-form') {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    return res.end('<title>Partial</title><input id="message" value="draft"><img src="/stuck-image">')
+  }
   if (req.url === '/slow-form') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     return res.end('<!doctype html><html style="scroll-behavior:smooth"><title>慢表单</title>' +
@@ -83,6 +88,54 @@ async function poll(check) {
   }
   throw new Error('fixture condition timed out')
 }
+async function checkComponentCleanup() {
+  // Simulate failures from both the tool registry and the prompt provider.
+  // The component's lease must still be revoked and remountable.
+  const entries = new Map()
+  let cleanup
+  let count = 0
+  const broken = {
+    ...ctx,
+    effect: setup => { cleanup = setup() },
+    tools: { register(tool) {
+      entries.set(tool.name, tool)
+      return () => {
+        if (++count === 2) throw new Error('injected registry failure')
+        entries.delete(tool.name)
+      }
+    } },
+    systemPrompt: { section: () => () => { throw new Error('injected prompt failure') } },
+  }
+  mountComponent(broken, 'basic')
+  const registered = entries.size
+  assert.throws(cleanup, error => error instanceof AggregateError && error.errors.length === 2)
+  cleanup()
+  assert.equal(count, registered)
+  assert.equal(entries.size, 1)
+  assert.equal(core.leases.has('basic'), false)
+  const [stale] = entries.values()
+  await assert.rejects(stale.execute({}, { agent: { id: 'disabled' } }), /component disabled/)
+}
+
+async function checkToolArguments() {
+  const id = 'argument-validation'
+  const tool = (name, args = {}) => call(name, args, id)
+  await assert.rejects(tool('open', { url: 'file:///invalid' }), /unsupported URL protocol/)
+  await assert.rejects(tool('scroll', { deltaY: 0 }), /cannot both be zero/)
+  for (const key of ['url', 'text', 'selector']) {
+    await assert.rejects(tool('wait', { [key]: '  ' }), new RegExp('wait ' + key + ' must be'))
+  }
+  assert.equal(core.client.conversations.has(id), false)
+  const url = 'data:text/html,' + encodeURIComponent('<title>Input check</title><div style="width:300vw">a test b</div>')
+  assert.equal((await tool('open', { url })).title, 'Input check')
+  assert.equal((await tool('wait')).ready, true)
+  assert.equal((await tool('wait', { text: ' test ', selector: 'div', url: 'data:' })).ready, true)
+  assert.equal((await tool('wait', { text: '  test ', timeoutMs: 250 })).ready, false)
+  assert.equal((await tool('scroll', { deltaX: 120, deltaY: 0 })).deltaX, 120)
+  await tool('close')
+  console.log('PASS: component cleanup after errors, URL protocols, horizontal scroll and wait conditions')
+}
+
 async function checkReview() {
   const tool = (op, args = {}) => call(op, args, 'review')
   await assert.rejects(tool('review'), /No existing/)
@@ -235,6 +288,52 @@ async function checkSharedWindows() {
   console.log('PASS: shared persistent HttpOnly login, distinct native windows, concurrent tabs and input, private popup/approval routing, reset and restart')
 }
 
+async function independentWindow({ host, windowId }) {
+  // No opener, separate window, same persistent context, like Cmd+N.
+  const [page] = await Promise.all([
+    host.context.waitForEvent('page', { timeout: 5000 }),
+    host.session.send('Target.createTarget', { url: 'about:blank', newWindow: true }),
+  ])
+  assert.notEqual((await host.inspect(page)).windowId, windowId)
+  return page
+}
+
+async function checkIndependentWindows() {
+  if (!core.client.settings.options.headless) return
+  const client = new PlaywrightClient({ windowMode: 'headless' }, { DSH_HOME: join(directory, 'independent') })
+  client.configureComponents(['basic'])
+  const run = (op, args = {}) => client.call(op, { component: 'basic', conversationId: 'work', ...args })
+  try {
+    await run('navigate', { url: origin })
+    const owner = client.conversations.get('work')
+    const { host } = owner
+    const extra = await independentWindow(owner)
+    await extra.goto(origin)
+    await extra.fill('#message', 'independent draft')
+    for (const action of ['close', 'reset', 'manual']) {
+      await run('navigate', { url: origin })
+      assert.equal((await run('tabs', { action: 'list' })).tabs.length, 1)
+      assert.equal(host.owners.has(extra), false)
+      if (action === 'manual') {
+        const owner = client.conversations.get('work')
+        await owner.active.page.close()
+        await poll(() => !host.members.size)
+      } else await run(action)
+      assert.equal(extra.isClosed(), false, action + ' closed an independent window')
+      assert.equal(await extra.inputValue('#message'), 'independent draft')
+      assert.equal(client.hosts.get('shared'), host)
+    }
+    // Close a new task before it finishes attaching to the retained process.
+    const interrupted = assert.rejects(run('navigate', { url: origin }), /conversation closed/)
+    await run('close')
+    await interrupted
+    assert.equal(extra.isClosed(), false, 'cancelled startup closed an independent window')
+    await extra.close()
+    await poll(() => host.closed && !client.hosts.size)
+    console.log('PASS: independent draft survives close, reset, manual close and fresh conversations; last window exits')
+  } finally { await client.dispose() }
+}
+
 async function checkPrivateProfiles() {
   for (const mode of ['conversation', 'isolated']) {
     const client = new PlaywrightClient({}, { ...process.env, BROWSER_USE_SESSION_MODE: mode })
@@ -246,6 +345,18 @@ async function checkPrivateProfiles() {
       assert.equal((await open('legacy-A', '/account')).title, 'Signed in')
       await client.call('close', { conversationId: 'legacy-A', component: 'basic' })
       assert.equal((await open('legacy-A', '/account')).title, mode === 'isolated' ? 'Guest' : 'Signed in')
+      if (mode === 'isolated' && client.settings.options.headless) {
+        await open('legacy-A', '/login')
+        const previous = client.conversations.get('legacy-A')
+        const extra = await independentWindow(previous)
+        await extra.goto(origin + '/account')
+        await client.call('reset', { conversationId: 'legacy-A', component: 'basic' })
+        assert.equal((await open('legacy-A', '/account')).title, 'Guest')
+        assert.notEqual(client.conversations.get('legacy-A').host, previous.host)
+        assert.equal(await extra.title(), 'Signed in')
+        await extra.close()
+        await poll(() => previous.host.closed)
+      }
     } finally { await client.dispose() }
   }
   console.log('PASS: per-conversation persistent and isolated temporary profiles')
@@ -380,6 +491,58 @@ async function checkSlowNavigation() {
   console.log('PASS: loading-page inspections, ordered writes, first click with smooth scrolling, async assertions')
 }
 
+async function checkNavigationDeadline(committed) {
+  const id = 'deadline-' + committed
+  const tool = (name, args) => call(name, args, id, AbortSignal.timeout(40000))
+  const initial = await tool('open', { url: origin })
+  const tab = core.client.conversations.get(id).active
+  await tab.page.fill('#message', 'draft')
+  await assert.rejects(tool('open', { url: origin + (committed ? '/stuck-form' : '/no-response') }), /navigation timed out/)
+  if (committed) assert.equal((await tool('state')).title, 'Partial')
+  else await assert.rejects(tool('state'), /not committed/)
+  const before = committed ? await tool('snapshot') : initial
+  await assert.rejects(tool('eval', { expression: 'message.value = "wrong"' }), /NAVIGATION_TIMEOUT/)
+  const state = await tool('state')
+  assert.equal(state.title, committed ? 'Partial' : initial.title)
+  await assert.rejects(tool('click', { ref: before.elements.find(el => el.selector === '#message').ref }), /stale/)
+  assert.equal((await tool('eval', { expression: 'message.value' })).value, 'draft')
+  assert.equal((await tool('open', { url: origin + '/next' })).title, '第二页')
+  await tool('close')
+}
+
+async function checkScriptDeadline() {
+  const id = 'script-deadline'
+  const tool = (name, args, ms = 40000) => call(name, args, id, AbortSignal.timeout(ms))
+  const other = await tool('open', { url: origin + '/next' })
+  const tabId = (await tool('tabs', { action: 'new' })).activeTabId
+  const initial = await tool('open', { url: origin, tabId })
+  const tab = core.client.conversations.get(id).target(tabId)
+  const timed = assert.rejects(tool('assert', {
+    tabId, js: 'new Promise(resolve => { window.finishScript = resolve })',
+  }), /TOOL_TIMEOUT.*after the script was sent/)
+  await tab.page.waitForFunction(() => typeof window.finishScript === 'function')
+  await assert.rejects(tool('eval', { tabId, expression: 'message.value = "wrong"' }, 200), /TOOL_TIMEOUT.*before this script was sent/)
+  const queued = assert.rejects(tool('eval', { tabId, expression: 'message.value = "wrong"' }), /QUEUE_CANCELLED/)
+  await Promise.all([timed, queued])
+  assert.equal((await tool('state', { tabId: other.tabId }, 3000)).title, '第二页')
+  const preview = await tool('state', { tabId }, 5000)
+  assert.equal(preview.title, initial.title)
+  assert.equal(preview.scriptPending, true)
+  await assert.rejects(tool('open', { tabId, url: origin + '/next' }), /TAB_UNRESPONSIVE/)
+  await assert.rejects(tool('eval', { tabId, expression: 'message.value = "wrong"' }), /TAB_UNRESPONSIVE/)
+  await tab.page.evaluate(() => { document.title = 'Late result'; window.finishScript(true) })
+  await poll(() => {
+    try { tab.checkPage('snapshot'); return true } catch { return false }
+  })
+  await assert.rejects(tool('key', { tabId, key: 'Enter' }), /SCRIPT_INTERRUPTED/)
+  const fresh = await tool('state', { tabId })
+  assert.equal(fresh.title, 'Late result')
+  assert.equal(fresh.scriptPending, undefined)
+  await assert.rejects(tool('click', { tabId, ref: initial.elements[0].ref }), /stale/)
+  assert.equal((await tool('eval', { tabId, expression: 'message.value' })).value, '')
+  await tool('close')
+}
+
 async function checkFilePickersAndNames() {
   const id = 'file-picker-regressions'
   const tool = (name, args = {}) => call(name, args, id)
@@ -441,6 +604,7 @@ async function checkFilePickersAndNames() {
 
 try {
   apply(ctx)
+  await checkComponentCleanup()
   mountComponent(ctx, 'basic')
   const downloadDir = process.env.BROWSER_USE_DOWNLOAD_DIR
   writeFileSync(downloadDir, 'a regular file in place of the configured download directory')
@@ -642,11 +806,17 @@ try {
   await checkReview()
   await checkBeforeUnload()
   await checkSharedWindows()
+  await checkIndependentWindows()
   await checkPrivateProfiles()
   await checkTabLifecycle()
   await checkFrameInputs()
   await checkFilePickersAndNames()
+  await checkToolArguments()
   await checkSlowNavigation()
+  if (core.client.settings.options.headless) {
+    await Promise.all([checkNavigationDeadline(false), checkNavigationDeadline(true), checkScriptDeadline()])
+    console.log('PASS: stalled promise and pre/post-commit navigation deadlines, draft preservation, no late writes, tab recovery')
+  }
   assert.equal(covered.size, 25)
   console.log('PASS: beforeunload stay/leave, cancelled script across tabs, native selection after close, frame-scoped upload, closed-shadow editor, partial fast input, initial print')
   console.log('PASS: all 25 browser tools, A/B/A native tab selection, serialized page actions, navigation timeout ordering across tabs, interrupted input, background popup routing, dialogs, files and session isolation')

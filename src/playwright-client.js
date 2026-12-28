@@ -81,11 +81,20 @@ class Conversation {
     if (this.pages.has(page)) return this.pages.get(page)
     this.host.owners.set(page, this)
     const tab = createPage(page, this, this.client)
+    // The opener's task window is known synchronously. A first CDP lookup
+    // may already see a tab dragged into a different window.
+    tab.windowId = this.windowId
     this.pages.set(page, tab)
     this.tabs.set(tab.id, tab)
     if (!this.active) this.setActive(tab)
-    page.on('popup', child => {
-      if (this.lifetime.signal.aborted) { void child.close().catch(() => {}); return }
+    tab.onPage('popup', child => {
+      if (this.host.detached.has(child)) return
+      if (this.lifetime.signal.aborted) {
+        void this.host.inOriginalWindow(child, tab.windowId).then(owned => {
+          if (owned) return child.close()
+        }).catch(() => {})
+        return
+      }
       const popup = this.adopt(child)
       if (this.active === tab) this.setActive(popup)
       else {
@@ -96,6 +105,19 @@ class Conversation {
       }
     })
     return tab
+  }
+
+  async closeOwnedTab(tab) {
+    const { page } = tab
+    if (page.isClosed() || this.host.detached.has(page)) return
+    if (!this.client.settings.options.headless && !await this.host.inOriginalWindow(page, tab.windowId)) {
+      this.host.detached.add(page)
+      tab.relinquish()
+      throw new Error('Tab moved or its window could not be verified. The page was left open.')
+    }
+    // Selection/attachment can have failed during the asynchronous window
+    // check. Never close a page that has since been relinquished.
+    if (this.pages.get(page) === tab && !this.host.detached.has(page)) await page.close()
   }
 
   remove(tab) {
@@ -118,15 +140,21 @@ class Conversation {
   async start() {
     try {
       await this.host.ready
-      this.lifetime.signal.throwIfAborted()
+      // Even a cancelled join can be sharing a host with a user's window.
+      // Record successful host startup before checking our own cancellation.
       this.context = this.host.context
+      this.lifetime.signal.throwIfAborted()
       this.browserSession = this.host.session
       const page = await this.host.openWindow(this)
       await this.adopt(page).ready
       this.lifetime.signal.throwIfAborted()
     } catch (error) {
       this.lifetime.abort(error)
-      await this.release()
+      // All waiters, including a concurrent handoff awaiting ready, must see
+      // the original startup failure even when Chrome also fails to close.
+      try { await this.release() } catch (cleanupError) {
+        console.error('[dsh-browser-use-automation] Cleanup after browser startup failure also failed', cleanupError)
+      }
       throw error
     }
   }
@@ -149,10 +177,7 @@ class Conversation {
     this.nativeRefresh = this.syncNativeSelection().catch(() => {}).finally(() => { this.nativeRefresh = undefined })
   }
 
-  async syncNativeSelection() {
-    if (this.tabs.size < 2) { this.followSelectionAfterClose = false; return this.target() }
-    const previous = this.active
-    const guarded = [...this.backgroundPopups]
+  async selectedPageId() {
     const session = this.browserSession
     const { targetInfos } = await session.send('Target.getTargets', { filter: [{ type: 'tab' }] })
     let selected = targetInfos.filter(info => info.embedderData?.tabActive)
@@ -165,7 +190,15 @@ class Conversation {
     }
     // Older Chromium and multiple user-created windows may not identify a unique active tab.
     if (selected.length !== 1) return
-    const pageId = await this.pageIdForTab(selected[0].targetId)
+    return this.pageIdForTab(selected[0].targetId)
+  }
+
+  async syncNativeSelection() {
+    if (this.tabs.size < 2) { this.followSelectionAfterClose = false; return this.target() }
+    const previous = this.active
+    const guarded = [...this.backgroundPopups]
+    const pageId = await this.selectedPageId()
+    if (!pageId) return
     for (const tab of this.tabs.values()) {
       await tab.ready
       if (tab.pageTargetId === pageId) {
@@ -245,6 +278,7 @@ class Conversation {
       const tab = this.target(tabId)
       await tab.ready
       tab.ui.assertUnblocked()
+      tab.checkPage('review')
       if (!/^https?:/i.test(tab.page.url())) throw new Error('Review requires an existing http(s) page.')
       if ([...this.tabs.values()].some(t => t.busy)) throw new Error('Wait for pending page operations to finish before review.')
       await this.activate(tab, await this.syncNativeSelection(), signal)
@@ -266,6 +300,7 @@ class Conversation {
     // A queued action must not outlive a dialog it encountered. An implicit
     // target can still change if an earlier queued call selects another tab.
     const tabAtArrival = this.target(args.tabId)
+    const pendingAtArrival = tabAtArrival.pendingSignal
     let blockedAtArrival
     try { tabAtArrival.ui.assertUnblocked() } catch (error) {
       if (args.tabId !== undefined) throw error
@@ -274,10 +309,15 @@ class Conversation {
     const outcome = await this.enqueue(signal, async () => {
       const native = await this.syncNativeSelection()
       const tab = this.target(args.tabId)
+      if (tab === tabAtArrival) pendingAtArrival.throwIfAborted()
       if (blockedAtArrival && tab === tabAtArrival) throw blockedAtArrival
       tab.ui.assertUnblocked()
+      const pending = tab.pendingSignal
       const perform = async selected => {
+        pending.throwIfAborted()
+        tab.checkPage(op)
         await this.activate(tab, selected, signal)
+        pending.throwIfAborted()
         if (this.host.native) return whileMinimized(this, tab, signal, active => tab.run(op, args, active, job))
         return tab.run(op, args, signal, job)
       }
@@ -302,7 +342,7 @@ class Conversation {
         const tab = this.target(id)
         if (this.tabs.size === 1) this.adopt(await this.host.newTab(this, signal, true))
         signal.throwIfAborted()
-        await tab.page.close()
+        await this.closeOwnedTab(tab)
       }
       if (action === 'list' || action === 'close') {
         await Promise.all(this.host.routing)
@@ -322,15 +362,22 @@ class Conversation {
   }
 
   async release(keepWarm = false) {
-    if (!this.host.members.delete(this)) return
-    this.host.windows.delete(this.windowId)
-    this.host.downloads?.cancel(this.id, 'conversation closed')
-    const grace = keepWarm && !this.client.disposed && this.client.settings.idleMs
-    if (!this.host.members.size && !grace) return this.host.close()
-    await Promise.all([...this.pages.keys()].map(page => page.close().catch(() => {})))
-    if (this.host.members.size || this.host.closed || this.host.closing) return
-    if (grace && !this.client.disposed && !this.host.context.pages().length) this.host.park(grace)
-    else await this.host.close()
+    const host = this.host
+    if (!host.members.has(this)) return
+    host.windows.delete(this.windowId)
+    host.downloads?.cancel(this.id, 'conversation closed')
+    // Stay registered until our own close events have drained. Otherwise the
+    // last page's close listener could bypass the tool's warm reuse period.
+    if (host.members.size === 1 && host.initialPage?.url() === 'about:blank') {
+      const unused = host.initialPage
+      host.initialPage = undefined
+      await unused.close().catch(() => {})
+    }
+    await Promise.all([...this.tabs.values()].map(tab => this.closeOwnedTab(tab).catch(() => {})))
+    host.members.delete(this)
+    if (host.members.size || host.closed || host.closing) return
+    if (!this.context || this.client.disposed) return host.close()
+    return host.retireIfEmpty(keepWarm ? this.client.settings.idleMs : 0)
   }
 }
 
@@ -347,7 +394,10 @@ export class PlaywrightClient {
 
   acquire(conversation) {
     const { mode } = this.settings
-    const key = mode === 'shared' ? 'shared' : createHash('sha256').update(conversation.id).digest('hex')
+    // An isolated profile may still have a user window after reset. Never
+    // reconnect a subsequent conversation to that temporary profile.
+    const key = mode === 'isolated' ? Symbol()
+      : mode === 'shared' ? 'shared' : createHash('sha256').update(conversation.id).digest('hex')
     let host = this.hosts.get(key)
     if (!host || host.closing || host.closed) {
       const previous = host?.closing
@@ -389,8 +439,28 @@ export class PlaywrightClient {
     return closing
   }
 
-  async call(op, args, signal = new AbortController().signal) {
-    signal = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+  async call(op, args, signal, { hasDeadline = false } = {}) {
+    // A lease's unload signal is not a deadline. Only registered tools carry
+    // a budget that already covers startup, queueing and any human approval.
+    if (!hasDeadline || !signal) {
+      const deadline = AbortSignal.timeout(this.isReady(args.conversationId) ? 60_000 : 90_000)
+      signal = signal ? AbortSignal.any([signal, deadline]) : deadline
+    }
+    const job = {}
+    try {
+      return await untilAborted(this.#dispatch(op, args, signal, job), signal)
+    } catch (error) {
+      if (op === 'eval' && signal.aborted && error === signal.reason && error?.name === 'TimeoutError') {
+        throw new DOMException(job.scriptStarted
+          ? 'TOOL_TIMEOUT: The overall deadline expired after the script was sent. It may still change the page. Do not repeat it. Check browser_use_state or use another tab.'
+          : 'TOOL_TIMEOUT: The overall deadline expired before this script was sent. It did not run.', 'TimeoutError')
+      }
+      if (!job.inputProgress) throw error
+      throw new Error(inputErrorMessage(error, job.inputProgress), { cause: error })
+    }
+  }
+
+  async #dispatch(op, args, signal, job) {
     signal.throwIfAborted()
     const { component, conversationId: id, tabId, action } = args
     if (this.disposed) throw new Error('browser core is disposed')
@@ -400,7 +470,7 @@ export class PlaywrightClient {
     if (op === 'downloads') return { downloads: this.downloads.list(id) }
     if (this.closing.has(id)) {
       await untilAborted(this.closing.get(id), signal)
-      return this.call(op, args, signal)
+      return this.#dispatch(op, args, signal, job)
     }
     let conversation = this.conversations.get(id)
     const first = !conversation
@@ -455,11 +525,7 @@ export class PlaywrightClient {
       if (op === 'prepareUpload') return { ...await tab.ui.prepareUpload(args.requestId), tabId: tab.id }
       return tab.ui.upload(args.requestId, args.paths, () => signal.throwIfAborted())
     }
-    const job = {}
-    try { return await conversation.runPage(op, args, signal, job) } catch (error) {
-      if (!job.inputProgress) throw error
-      throw new Error(inputErrorMessage(error, job.inputProgress), { cause: error })
-    }
+    return conversation.runPage(op, args, signal, job)
   }
 
   dispose() {

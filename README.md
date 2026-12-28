@@ -2,7 +2,13 @@
 
 DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动本机 Google Chrome，每个对话拥有自己的窗口和标签页，各对话默认共享网站登录。首次打开页面才启动浏览器，空会话查询标签、请求或下载时无需启动。
 
-## 1.1.0 升级说明
+## 1.1.1 升级说明
+
+- 关闭或重置对话时，插件会保留在专用 Chrome 中手动另开的窗口，以及已移出任务窗口的标签。退出 Chrome 或重载插件前仍请保存草稿。
+- 页面加载或脚本长时间无响应时，插件会取消该标签排队中的操作。其他标签可以继续工作。脚本超时后仍可能修改页面，请先用 `browser_use_state` 检查，避免重复提交。
+- 扩展 DSH 预发布版本兼容范围，修复首次启动的超时计算和工具卸载时的错误处理。升级后无需修改 1.1.0 的配置。
+
+### 从 1.1.0 之前的版本升级
 
 - **所有窗口模式都只支持 Google Chrome。** Windows 找不到 Chrome 时会提示安装，不再自动切换到 Edge。原来指定了 `msedge` 的用户，请移除核心配置 `channel` 或环境变量 `BROWSER_USE_CHANNEL`，或将它改成 `chrome` 后重载。自定义浏览器路径也请改为 Chrome。
 - 已有的 Chrome 专用资料可以继续使用。插件不会读取、迁移或删除旧的 `playwright/msedge` 资料。曾用 Edge 登录或在 Windows 上只设置过自定义浏览器路径的用户，可能需要在 Chrome 里重新登录一次。
@@ -12,7 +18,7 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 
 在 dshmarket 的原条目安装或更新 `dsh-browser-use-automation`。使用 CLI 时指定需要安装的 profile，例如 `dsh plugin --profile web add dsh-browser-use-automation`。如需从本地安装，可将命令末尾的包名替换为下载的 `.tgz` 绝对路径，然后重载相应的 DSH profile。[npm 安装包](https://www.npmjs.com/package/dsh-browser-use-automation) · [GitHub Release](https://github.com/laoyingfuhuole/dsh-browser-use-automation/releases/latest)
 
-插件支持从 DSH 0.1.1-rc.2 到 0.3 系列的宿主，最低需要 Node.js 22.19。使用 CLI 时还要满足宿主的 Node.js 要求，例如 DSH 0.3.0-rc.3 需要 `^24.22.3 || >=26.13.1`。桌面版自带运行环境。
+插件支持从 DSH 0.1.1-rc.2 到 0.4 系列的宿主，预发布版本以 [package.json](package.json) 逐个声明的补丁版本范围为准。宿主及两个 SDK 的版本范围保持一致。最低需要 Node.js 22.19。使用 CLI 时还要满足宿主的 Node.js 要求，例如 DSH 0.3.0-rc.3 需要 `^24.22.3 || >=26.13.1`。桌面版自带运行环境。
 
 安装前请确认本机已有 [Google Chrome](https://www.google.com/chrome/)。插件的运行依赖只有 `playwright-core`，安装及更新插件无需下载浏览器。
 
@@ -28,7 +34,7 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 | `BROWSER_USE_HEADLESS=0` | 使用原生可见窗口、地址栏和标签栏，适合手动或扫码登录。也可在核心组件配置 `headless: false`。可见模式启动窗口或切换标签时可能切到前台。 |
 | `BROWSER_USE_CHANNEL=chrome` | 默认值，通常无需设置。核心组件的 `channel` 配置优先。 |
 | `BROWSER_USE_EXECUTABLE_PATH` | 指定非标准安装的 Chrome 可执行文件绝对路径。Windows 使用 `chrome.exe`，macOS 使用应用包内的 `Contents/MacOS/Google Chrome`。 |
-| `BROWSER_USE_SESSION_MODE` | `shared` 默认共享登录，`conversation` 按对话持久保存登录，`isolated` 每个对话使用临时资料，关闭或重置时清除。 |
+| `BROWSER_USE_SESSION_MODE` | `shared` 默认共享登录，`conversation` 按对话持久保存登录，`isolated` 每个对话使用临时资料，关闭或重置后新任务使用全新资料，原临时资料随对应浏览器进程退出而清除。 |
 
 在启动 DSH 时传入环境变量。用可见模式完成登录、关闭插件浏览器后，切回无界面模式即可继续使用同一账号。共享资料位于 `$DSH_HOME/browser-use/playwright/chrome/shared`，`DSH_HOME` 默认为 `~/.dsh`。可用 `BROWSER_USE_USER_DATA_DIR` 指定专用资料根目录。关闭或重置只影响发起操作的对话，其他对话的页面和草稿可继续使用。
 
@@ -39,6 +45,10 @@ DeepSeek Harness 的后台浏览器自动化插件。模型用 Playwright 驱动
 1. 告诉模型「填写完成后留给我审核，不要提交」。工具会选中目标标签并暂停该对话，不生成审核链接。
 2. 从 Windows 任务栏或 Mac 程序坞按标题找到最小化的浏览器窗口。可使用原生地址栏和所有标签页，手动修改直接作用于网页。不要关闭仍需保留的标签。
 3. 看完后再次最小化原窗口（Mac 可按 ⌘M），再告诉模型下一步。切换到其他应用不会解除暂停。重新最小化只结束交接，不代表批准提交。模型应重新获取快照。
+
+在插件专用 Chrome 中，按 ⌘N（Windows 为 Ctrl+N）另开的独立窗口会保留。关闭或重置任务时，插件只清理能确认仍在原任务窗口里的页面。拖到其他窗口的标签和创建过程中已经跳转、无法核实归属的页面会保留。按 ⌘T 或 Ctrl+T 在任务窗口内新增的标签仍属于任务。独立窗口与原任务共用该浏览器的登录资料，新的自动化任务不会接管其中的草稿。
+
+手动关闭最后一个窗口且已没有其他任务时，插件会立即退出该 Chrome 进程。模型通过关闭工具释放最后一个窗口、且没有其他任务或页面时，原生共享模式默认保留空进程 10 秒。退出 Chrome、停用或重载插件核心仍可能关闭全部插件窗口，请提前保存工作。
 
 原生模式使用插件专用浏览器资料。它通过 Playwright 私有管道加载随包的窗口辅助扩展，使用 Chrome 的标签 API 在不激活整扇窗口的情况下切换标签。扩展没有网站权限、网页注入脚本或对外消息接口。需要浏览器允许通过管道加载本地扩展，受管理设备可能禁用此能力。失败时不会退回到主动弹出窗口。
 
@@ -70,7 +80,15 @@ Windows 原生窗口最小化时，浏览器可能没有可截图的显示画面
 
 正文读取支持选择器、长度预算和 `nextCursor`，适合长页面。范围快照和 `includeSelectors: false` 可减少模型收到的内容。输入有 `human` 和 `fast` 两种模式，都会在光标处输入或替换选区。导航或重新快照会使旧 ref 失效。输入取消后应先检查实际内容，再决定是否继续。
 
-打开页面超过 15 秒，刷新或后退超过 10 秒时工具会报告超时。超时后，如果浏览器已切换到新文档，即使图片等资源还在加载，也可查询状态、截图、获取快照和读取正文。此时内容可能不完整。点击、输入、脚本和后续导航仍按顺序等待加载结束，其他标签可以继续使用。
+打开页面超过 15 秒，刷新或后退超过 10 秒时，工具会先报告超时。若新文档已出现，可以检查状态、截图、获取快照和读取正文。内容可能不完整。点击、输入、脚本和后续导航会继续排队，其他标签可正常使用。
+
+从导航开始算起，满 30 秒仍未加载完成时，插件会取消该标签排队中的操作，清除旧 ref，并在能确认仍由自动化控制时尝试停止加载。此时可能仍停留在原网页，或只加载了新网页的一部分。收到 `NAVIGATION_TIMEOUT` 后，先用 `browser_use_state` 或 `browser_use_snapshot` 核对页面，再决定是否继续。
+
+`browser_use_eval` 和 `browser_use_assert` 的脚本从实际执行开始最多等待 30 秒。`TOOL_TIMEOUT` 表示包含启动和排队的总预算已用完，提示会说明脚本是否已经发出。`SCRIPT_TIMEOUT` 表示脚本自身到达执行上限。已发出的脚本仍可能修改页面，不要自动重试。被取消的排队操作不会在恢复后补执行。
+
+取消后 2 秒脚本仍未结束时，原标签只允许通过 `browser_use_state` 限时查看页面状态。`scriptPending: true` 表示这只是临时预览。脚本结束后要重新查询状态或获取快照，才能继续填写或提交。如果预览也无响应，工具会报告 `TAB_UNRESPONSIVE`。可切换或新建标签继续工作。插件不会自动刷新或关闭原标签。
+
+首次调用为启动浏览器额外预留 30 秒，Chrome 启动本身限时 25 秒。例如打开页面的工具总预算首次为 90 秒，后续为 60 秒。宿主或用户可提前取消，页面加载和脚本执行各自的时限保持不变。
 
 快照和正文读取以顶层文档为范围。截图输出 JPEG 文件，PDF 导出当前页面。截图目录可在核心组件指定 `screenshotDir`，窗口尺寸可通过 `width` 和 `height` 设置，默认 1400 × 900。
 
@@ -93,11 +111,11 @@ DSH 0.3 的 Native 模式直接列出浏览器工具，PTC 模式通过 `run_cod
 | --- | --- |
 | `browser_use_tabs` | 用 `list` 查看标签 ID、标题、地址和当前页，用 `new` 新建空白页，用 `select` 或 `close` 操作指定标签 |
 | `browser_use_review` | 按需交出一个已有的无界面网页，默认 `start` 可指定 `tabId`，`cancel` 经 DSH 确认后撤销审核 |
-| `browser_use_open` | 打开 http(s) URL 并返回快照 |
+| `browser_use_open` | 打开 HTTP、HTTPS 或 `data:` 地址并返回快照。人工审核只支持 HTTP 和 HTTPS 页面 |
 | `browser_use_snapshot` | 返回编号的可交互元素，可限定区域、数量及 selector 展示 |
 | `browser_use_click` | 按快照 ref 执行真实鼠标点击 |
 | `browser_use_hover` | 按 ref 悬停，只移动页面指针、不点击 |
-| `browser_use_scroll` | 在页面 CSS 视口坐标发送真实滚轮事件，垂直/水平 |
+| `browser_use_scroll` | 默认向下滚动 600 个 CSS 像素。`deltaX` 和 `deltaY` 不能同时为 0。只想横向滚动时，设置非零的 `deltaX` 并将 `deltaY` 设为 0 |
 | `browser_use_key` | 发送受限功能键与修饰键组合，并尝试释放按下的键 |
 | `browser_use_type` | 聚焦 ref 元素，在光标处输入或替换选中文字，支持 human / fast 模式 |
 | `browser_use_insert_text` | 向当前聚焦的可编辑区域派发文本；缺少可编辑焦点时报错，无需快照 ref |
@@ -108,7 +126,7 @@ DSH 0.3 的 Native 模式直接列出浏览器工具，PTC 模式通过 `run_cod
 | `browser_use_upload` | 经主对话明确授权后，向待处理的 HTML 文件选择器提供指定文件 |
 | `browser_use_pdf` | 后台导出当前页面为 PDF，不调用实体打印机或系统打印框 |
 | `browser_use_eval` | 执行页面 JavaScript |
-| `browser_use_wait` | 等待加载、选择器、文本或 URL；非法选择器立即报错，有效条件超时返回 `ready: false` |
+| `browser_use_wait` | 省略所有条件时只等待页面加载。提供的 URL 前缀、选择器和正文条件必须全部满足。空字符串、纯空白和无效选择器会报错，有效条件超时返回 `ready: false` |
 | `browser_use_assert` | 校验选择器、文本、URL 或 JS 真值。异步表达式按 Promise 的完成值判断，拒绝时断言失败 |
 | `browser_use_state` | URL、标题、readyState、首段可见文本 |
 | `browser_use_read` | 读取顶层页面或 CSS 区域的渲染文本，支持长度预算、截断提示和 nextCursor 续读，不刷新 ref |

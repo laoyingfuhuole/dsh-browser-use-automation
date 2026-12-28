@@ -1,11 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createPageActions } from './page-actions.js'
+import { createPageActions, openURL } from './page-actions.js'
 import { createPageRequests } from './page-requests.js'
 import { reviewInput } from './review.js'
 import { ensureMinimized } from './native-window.js'
 
 const loadingInspections = new Set(['state', 'screenshot', 'snapshot', 'read'])
+const navigations = new Set(['navigate', 'back', 'reload'])
+const scriptLimit = 30_000
+const navigationLimit = 30_000
+const recoveryLimit = 2_000
+
+function unresponsive(reason) {
+  return new Error('TAB_UNRESPONSIVE: ' + reason + ' Do not retry the action. Switch to another tab or open a new one with browser_use_tabs.')
+}
 
 export function untilAborted(promise, signal) {
   return new Promise((resolve, reject) => {
@@ -60,6 +68,10 @@ export function createPage(page, conversation, client) {
   let navigation
   let queue = Promise.resolve()
   let deferred
+  let pendingWork = new AbortController()
+  let stalledScript
+  let unconfirmedLoad
+  let inspectionRequired
   let session
   let actions
   let checkViewport = client.settings.minimizedViewport
@@ -109,20 +121,34 @@ export function createPage(page, conversation, client) {
       return false
     })
   }
-  page.on('framenavigated', frame => {
+  // A tab moved into an independent window can outlive its conversation.
+  // Remove only this tab's listeners when relinquishing control of it.
+  const listeners = []
+  function onPage(event, listener) {
+    listeners.push([event, listener])
+    page.on(event, listener)
+  }
+  onPage('framenavigated', frame => {
     if (frame === page.mainFrame()) { version++; actions.invalidate(); ui.invalidate() }
     else invalidateFrame(frame)
   })
-  page.on('framedetached', invalidateFrame)
-  page.once('crash', () => { void page.close().catch(() => {}) })
-  page.once('close', () => {
+  onPage('framedetached', invalidateFrame)
+  // A restored window can finish loading under the user's control. Keep the
+  // requirement to inspect the document, but allow the tab to be used again.
+  onPage('load', () => { unconfirmedLoad = undefined })
+  onPage('crash', () => { void page.close().catch(() => {}) })
+  function detach() {
+    if (lifetime.signal.aborted) return
+    for (const [event, listener] of listeners) page.off(event, listener)
     lifetime.abort(new Error('browser tab closed'))
+    navigation?.controller.abort(lifetime.signal.reason)
     ui.invalidate()
     conversation.remove(tab)
-  })
+  }
+  onPage('close', detach)
   // Playwright delivers file choosers from all frames, including out-of-process
   // iframes. Bind approval to the original input handle and its actual frame.
-  page.on('filechooser', async chooser => {
+  onPage('filechooser', async chooser => {
     const revision = version
     const element = chooser.element()
     const dispose = () => element.dispose().catch(() => {})
@@ -152,6 +178,13 @@ export function createPage(page, conversation, client) {
   })
   const ready = (async () => {
     session = await page.context().newCDPSession(page)
+    if (lifetime.signal.aborted) return session.detach().catch(() => {})
+    session.on('Page.frameStartedNavigating', event => {
+      if (!navigation || event.frameId !== tab.pageTargetId) return
+      // A replacement navigation may have started without committing yet.
+      navigation.loaderId ??= event.loaderId
+      if (navigation.loaderId !== event.loaderId) navigation.superseded = true
+    })
     let metadata
     let browserDialog
     let pendingDialog
@@ -181,13 +214,16 @@ export function createPage(page, conversation, client) {
       if (pendingDialog) ui.closedDialog(pendingDialog.id, event.result)
       // A rejected history traversal may produce no load or navigation event.
       // Chromium has confirmed that the document stayed in place.
-      if (!event.result) leavingNavigation?.abort(new Error('Navigation cancelled: stayed on the current page'))
+      if (!event.result && leavingNavigation) {
+        leavingNavigation.abort(new Error('Navigation cancelled: stayed on the current page'))
+        if (unconfirmedLoad?.controller === leavingNavigation) unconfirmedLoad = undefined
+      }
       metadata = undefined
       browserDialog = undefined
       pendingDialog = undefined
       leavingNavigation = undefined
     })
-    page.on('dialog', dialog => {
+    onPage('dialog', dialog => {
       browserDialog = dialog
       registerDialog()
       if (browserDialog === dialog) {
@@ -211,8 +247,7 @@ export function createPage(page, conversation, client) {
   ready.catch(() => {})
   async function startNavigation(op, args, options, signal) {
     if (op === 'navigate') {
-      if (!['http:', 'https:', 'data:'].includes(new URL(args.url).protocol)) throw new Error('unsupported URL protocol')
-      return page.goto(args.url, options)
+      return page.goto(openURL(args.url), options)
     }
     if (op === 'reload') return page.reload(options)
     const history = await send('Page.getNavigationHistory')
@@ -222,7 +257,120 @@ export function createPage(page, conversation, client) {
   }
 
   function canInspectLoadingPage(op) {
-    return navigation?.timedOut && loadingInspections.has(op)
+    return navigation?.timedOut && !navigation.recovering && loadingInspections.has(op)
+  }
+
+  function discardQueued(error, cancellation = error) {
+    const previous = pendingWork
+    pendingWork = new AbortController()
+    actions.invalidate()
+    inspectionRequired = error
+    previous.abort(cancellation)
+  }
+
+  function checkPage(op) {
+    if (stalledScript && op !== 'state') throw stalledScript
+    if (unconfirmedLoad) throw unconfirmedLoad.error
+    if (inspectionRequired && !loadingInspections.has(op) && !navigations.has(op)) throw inspectionRequired
+  }
+
+  async function recoverNavigation(pending) {
+    const revision = version
+    const deadline = new AbortController()
+    const signal = AbortSignal.any([deadline.signal, lifetime.signal])
+    const timer = setTimeout(() => deadline.abort(), recoveryLimit)
+    try {
+      // Only stop the original document, never a human's replacement load.
+      if (client.settings.native) await untilAborted(ensureMinimized(conversation, tab), signal)
+      signal.throwIfAborted()
+      if (navigation !== pending || pending.superseded || revision !== version || version > pending.version + 1
+        || conversation.review || ui.status().requests.length || (!client.settings.native && !client.settings.options.headless)) {
+        throw new Error('Cannot safely stop this load')
+      }
+      await untilAborted(send('Page.stopLoading'), signal)
+      signal.throwIfAborted()
+      const probe = await untilAborted(send('Runtime.evaluate', {
+        expression: 'document.readyState', returnByValue: true, timeout: recoveryLimit,
+      }), signal)
+      if (!['interactive', 'complete'].includes(probe.result?.value) || revision !== version || pending.superseded) {
+        throw new Error('Could not verify the document after stopping the load')
+      }
+    } catch {
+      if (!lifetime.signal.aborted && navigation === pending) {
+        unconfirmedLoad = {
+          controller: pending.controller,
+          error: unresponsive('Could not safely stop or confirm the timed-out navigation.'),
+        }
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async function evaluateScript(expression) {
+    const job = active
+    // CDP's timeout covers synchronous execution. A promise can still settle
+    // and change the document much later, even after DSH cancels the call.
+    const deadline = setTimeout(() => job.interrupt.abort(new DOMException(
+      'SCRIPT_TIMEOUT: The script reached its 30-second execution limit and may still change the page. Do not repeat it. Check browser_use_state or use another tab.',
+      'TimeoutError',
+    )), scriptLimit)
+    const grace = new AbortController()
+    let stalled
+    let timer
+    function invalidateScriptWork() {
+      discardQueued(
+        new Error('SCRIPT_INTERRUPTED: Check browser_use_state or take a fresh snapshot before continuing. Do not repeat the script.'),
+        new Error('QUEUE_CANCELLED: This action was not sent because an earlier script was interrupted. Inspect browser_use_state before continuing.'),
+      )
+    }
+    function cancelled() {
+      if (lifetime.signal.aborted) return
+      const timeout = job.signal.reason?.name === 'TimeoutError'
+      if (timeout) invalidateScriptWork()
+      timer = setTimeout(() => {
+        stalled = unresponsive('The previous script has not finished. Only browser_use_state is available on this tab.')
+        stalledScript = stalled
+        if (!timeout) invalidateScriptWork()
+        grace.abort(stalled)
+      }, recoveryLimit)
+    }
+    job.signal.addEventListener('abort', cancelled, { once: true })
+    job.scriptStarted = true
+    const script = actions.evaluateResult(expression, scriptLimit).finally(() => {
+      if (stalledScript === stalled) stalledScript = undefined
+    })
+    try {
+      return await untilAborted(script, AbortSignal.any([grace.signal, lifetime.signal]))
+    } finally {
+      job.signal.removeEventListener('abort', cancelled)
+      clearTimeout(deadline)
+      clearTimeout(timer)
+    }
+  }
+
+  async function pendingScriptState() {
+    // A pending Promise need not block the renderer. Probe in a separate
+    // world without user activation, page-defined getters or new element refs.
+    const signal = AbortSignal.any([active.signal, AbortSignal.timeout(recoveryLimit)])
+    const revision = version
+    try {
+      const { executionContextId } = await untilAborted(send('Page.createIsolatedWorld', {
+        frameId: tab.pageTargetId, worldName: 'dsh-pending-script-state',
+      }), signal)
+      signal.throwIfAborted()
+      if (!Number.isInteger(executionContextId) || revision !== version) throw new Error('No isolated context')
+      const state = await untilAborted(actions.pageState({
+        contextId: executionContextId, userGesture: false, awaitPromise: false, timeout: recoveryLimit,
+      }), signal)
+      // Even if the script settled during this probe, its final effects may
+      // be newer than the returned text. Require a fresh inspection.
+      if (revision !== version || !state) throw new Error('Page changed during inspection')
+      return { ...state, scriptPending: true }
+    } catch {
+      assertOperation()
+      throw unresponsive('Could not confirm the page state while the previous script was pending.')
+    }
   }
 
   async function dispatch(op, args) {
@@ -230,7 +378,7 @@ export function createPage(page, conversation, client) {
     // Only public web documents and the initial blank page are automation targets.
     const url = page.url()
     if (op !== 'navigate' && url !== 'about:blank' && !/^(https?:|data:)/i.test(url)) {
-      throw new Error('This browser page is outside the supported web protocols. Open an http(s) URL to continue.')
+      throw new Error('This browser page is outside the supported web protocols. Open an HTTP, HTTPS or data: URL to continue.')
     }
     switch (op) {
       case 'navigate':
@@ -243,16 +391,29 @@ export function createPage(page, conversation, client) {
         const pending = { controller: new AbortController(), version, timedOut: false }
         navigation = pending
         const options = { waitUntil: 'load', timeout: 0, signal: pending.controller.signal }
-        const load = startNavigation(op, args, options, job.signal)
+        const load = untilAborted(startNavigation(op, args, options, job.signal), pending.controller.signal)
         const timer = setTimeout(() => {
           pending.timedOut = true
           job.interrupt.abort(new DOMException(
             `navigation timed out after ${timeoutMs}ms; this tab may still be loading`, 'TimeoutError',
           ))
         }, timeoutMs)
-        function finished() {
+        const hardLimit = setTimeout(() => {
+          if (navigation !== pending || pending.controller.signal.aborted) return
+          const where = version === pending.version ? 'No new document committed.' : 'The new document may be incomplete.'
+          const error = new Error('NAVIGATION_TIMEOUT: Loading exceeded 30 seconds. ' + where +
+            ' Queued actions were cancelled. Check browser_use_state or browser_use_snapshot before continuing.')
+          discardQueued(error)
+          // Stopping Chrome does not reliably release Playwright's load waiter.
+          // Abort it separately and keep the barrier until recovery finishes.
+          pending.recovering = recoverNavigation(pending)
+          pending.controller.abort(error)
+        }, navigationLimit)
+        async function finished() {
           clearTimeout(timer)
-          navigation = undefined
+          clearTimeout(hardLimit)
+          if (pending.recovering) await pending.recovering
+          if (navigation === pending) navigation = undefined
         }
         pending.settled = load.then(finished, finished)
         const response = await untilAborted(load, job.signal)
@@ -269,7 +430,7 @@ export function createPage(page, conversation, client) {
       case 'scroll': return actions.scroll(args)
       case 'wait': return actions.waitFor(args)
       case 'read': return actions.readText(args)
-      case 'state': return actions.pageState()
+      case 'state': return stalledScript ? pendingScriptState() : actions.pageState()
       case 'screenshot': {
         if (!client.settings.minimizedViewport) return actions.screenshot()
         // A Windows compositor can withhold a frame indefinitely while minimized.
@@ -315,12 +476,17 @@ export function createPage(page, conversation, client) {
         await reviewInput(page, args, guard)
         return {}
       }
-      case 'eval': return actions.evaluateResult(args.expression)
+      case 'eval': return evaluateScript(args.expression)
       case 'pdf': return ui.pdf()
       default: throw new Error('unknown browser operation: ' + op)
     }
   }
   const tab = {
+    onPage,
+    relinquish() {
+      detach()
+      void session?.detach().catch(() => {})
+    },
     async openBlank(marker, signal) {
       await ready
       const { executionContextId } = await send('Page.createIsolatedWorld', {
@@ -334,6 +500,8 @@ export function createPage(page, conversation, client) {
       if (result.exceptionDetails) throw new Error('Chrome could not open a tab in the conversation window')
     },
     id, page, ready, ui,
+    get pendingSignal() { return pendingWork.signal },
+    checkPage,
     get busy() { return Boolean(active || deferred || navigation) },
     invalidateRefs: () => actions.invalidate(),
     interruptInput() {
@@ -342,9 +510,10 @@ export function createPage(page, conversation, client) {
       }
     },
     deferUntilIdle(resume, caller, op) {
+      checkPage(op)
       // Inspections may pass writes waiting for load, never an active page operation.
       if (!active && (canInspectLoadingPage(op) || (!navigation && !deferred))) return
-      const signal = AbortSignal.any([caller, lifetime.signal])
+      const signal = AbortSignal.any([caller, lifetime.signal, pendingWork.signal])
       // Preserve arrival order, even if an earlier deferred operation starts
       // another navigation and reports its own timeout before the load finishes.
       const result = (deferred ?? Promise.resolve()).then(() => queue).then(() => navigation?.settled).then(() => {
@@ -361,12 +530,13 @@ export function createPage(page, conversation, client) {
       // queue until approval; calls made during the dialog must not run afterward.
       ui.assertUnblocked()
       const interrupt = new AbortController()
-      const signal = AbortSignal.any([caller, lifetime.signal, interrupt.signal])
+      const signal = AbortSignal.any([caller, lifetime.signal, interrupt.signal, pendingWork.signal])
       const result = queue.then(async () => {
         await ready
         if (navigation && !canInspectLoadingPage(op)) await navigation.settled
         signal.throwIfAborted()
         ui.assertUnblocked()
+        checkPage(op)
         if (checkViewport) {
           await conversation.host.native.prepareViewport(conversation, tab, session, checkViewport)
           checkViewport = undefined
@@ -376,7 +546,12 @@ export function createPage(page, conversation, client) {
           throw new Error('Navigation has not committed a new document yet. Check the tab again shortly.')
         }
         active = Object.assign(job, { op, interrupt, signal })
-        try { return await dispatch(op, args) } finally { active = undefined }
+        try {
+          const value = await dispatch(op, args)
+          signal.throwIfAborted()
+          if ((op === 'state' && !value.scriptPending) || op === 'snapshot' || navigations.has(op)) inspectionRequired = undefined
+          return value
+        } finally { active = undefined }
       })
       queue = result.catch(() => {})
       return untilAborted(result, signal)

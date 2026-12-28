@@ -5,6 +5,16 @@ import { BrowserCore } from '../src/core.js'
 
 const definitions = JSON.parse(readFileSync(new URL('../src/components.json', import.meta.url), 'utf8'))
 
+test('host and SDK ranges opt into the same DSH patch prereleases', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-system-prompt'], pkg.engines.dsh)
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], pkg.engines.dsh)
+  const ranges = pkg.engines.dsh.split(' || ')
+  for (const patch of ['0.1.2', '0.1.7', '0.2.4', '0.3.1', '0.4.0']) {
+    assert.ok(ranges.some(range => range.startsWith('^' + patch + '-')), 'missing prerelease range for ' + patch)
+  }
+})
+
 test('component map owns every tool exactly once and every export resolves inside one package', () => {
   const tools = Object.values(definitions).flatMap(group => group.tools)
   assert.equal(new Set(tools).size, tools.length)

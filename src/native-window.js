@@ -209,14 +209,11 @@ export class NativeWindows {
 
   async createMinimizedWindow() {
     const worker = await this.worker()
-    const url = 'about:blank#' + randomUUID()
-    const arrival = this.host.context.waitForEvent('page', { predicate: page => page.url() === url, timeout: 5000 })
     // Chrome can ignore the minimized state when given focus or geometry options.
-    const [page, created] = await Promise.all([arrival, worker.evaluate(async url => {
+    return this.host.createMarkedPage(url => worker.evaluate(async url => {
       const w = await chrome.windows.create({ url, type: 'normal', state: 'minimized' })
       return { id: w.id, state: w.state, focused: w.focused }
-    }, url)])
-    try {
+    }, url), async (page, created, url) => {
       if ((await this.host.inspect(page)).windowId !== created.id) throw new Error('Native window identity changed')
       // The extension callback can precede the OS minimize notification.
       // Wait for the existing window. Never create a second one or force focus.
@@ -232,15 +229,7 @@ export class NativeWindows {
       if (state.focused || state.state !== 'minimized' || page.url() !== url) {
         throw new Error('Chrome did not start minimized. Use headless mode to avoid native windows.')
       }
-      await page.evaluate(marker => {
-        if (location.href !== marker) throw new Error('Page changed during Chrome startup')
-        history.replaceState(null, '', 'about:blank')
-      }, url)
-      return page
-    } catch (error) {
-      if (page.url() === url) await page.close().catch(() => {})
-      throw error
-    }
+    })
   }
 
   async newTab(owner, signal) {
@@ -248,19 +237,36 @@ export class NativeWindows {
     await ensureMinimized(owner)
     const worker = await this.worker()
     signal.throwIfAborted()
-    const url = 'about:blank#' + randomUUID()
-    const arrival = this.host.context.waitForEvent('page', { predicate: page => page.url() === url, timeout: 5000 })
-    const [page, id] = await Promise.all([arrival, worker.evaluate(async ({ windowId, url }) => {
+    const windowId = owner.windowId
+    let nativeId
+    const page = await this.host.createMarkedPage(url => worker.evaluate(async ({ windowId, url }) => {
       if ((await chrome.windows.get(windowId)).state !== 'minimized') throw new Error('Window restored during tab creation')
       return (await chrome.tabs.create({ windowId, active: false, url })).id
-    }, { windowId: owner.windowId, url })])
-    const tab = owner.adopt(page)
-    await tab.ready
-    tab.nativeId = id
-    await this.select(owner, tab, signal)
-    signal.throwIfAborted()
-    if (page.url() === url) await page.evaluate(() => history.replaceState(null, '', 'about:blank'))
-    return page
+    }, { windowId, url }), async (page, id) => {
+      signal.throwIfAborted()
+      const info = await this.host.inspect(page)
+      if (info.windowId !== windowId || owner.windowId !== windowId) throw new Error('Native tab changed windows')
+      // Do not expose an unverified tab to conversation cleanup. The final
+      // marker check can still fail after Chrome successfully selected it.
+      await this.select(owner, { pageTargetId: info.targetId, nativeId: id }, signal)
+      nativeId = id
+      signal.throwIfAborted()
+    }, 5000, windowId)
+    let tab
+    try {
+      signal.throwIfAborted()
+      if (page.isClosed() || owner.windowId !== windowId) throw new Error('Native tab or window changed during creation')
+      tab = owner.adopt(page)
+      tab.nativeId = nativeId
+      await tab.ready
+      signal.throwIfAborted()
+      if (page.isClosed() || page.url() !== 'about:blank') throw new Error('Page changed during Chrome startup')
+      return page
+    } catch (error) {
+      this.host.detached.add(page)
+      tab?.relinquish()
+      throw error
+    }
   }
 
   async select(owner, tab, signal) {
@@ -288,7 +294,7 @@ export class NativeWindows {
       await chrome.tabs.update(target.id, { active: true })
       return target.id
     }, { windowId: owner.windowId, id: tab.nativeId, index })
-    if (await owner.syncNativeSelection() !== tab) throw new Error('Could not verify native tab selection. Inspect tabs before continuing.')
+    if (await owner.selectedPageId() !== tab.pageTargetId) throw new Error('Could not verify native tab selection. Inspect tabs before continuing.')
     tab.nativeId = id
   }
 }

@@ -67,6 +67,23 @@ test('fast typing splits by code point and never sends input to a covered field'
   assert.equal(a.element.value, text)
 })
 
+test('direct page calls enforce the same open, scroll and wait conditions as registered tools', async () => {
+  const page = pageHarness()
+  await page.tab.ready
+  const count = page.commands.length
+  await assert.rejects(page.run('navigate', { url: 'file:///tmp/test' }), /unsupported URL protocol/)
+  await assert.rejects(page.run('scroll', { deltaY: 0 }), /cannot both be zero/)
+  for (const key of ['url', 'text', 'selector']) {
+    await assert.rejects(page.run('wait', { [key]: '  ' }), new RegExp('wait ' + key + ' must be'))
+  }
+  assert.equal(page.commands.length, count)
+  assert.equal((await page.run('wait')).ready, true)
+  page.document.body.innerText = 'a test b'
+  assert.equal((await page.run('wait', { text: ' test ', selector: 'body', url: 'https://example.' })).ready, true)
+  const miss = await page.run('wait', { text: '  test ', timeoutMs: 250 })
+  assert.equal(miss.ready, false)
+})
+
 test('scroll rejects out-of-viewport points and eval truncation preserves the last complete code point', async () => {
   const a = pageHarness()
   assert.deepEqual(await a.run('scroll', { deltaX: 10, deltaY: 0 }), { dispatched: true, x: 650, y: 400, deltaX: 10, deltaY: 0 })

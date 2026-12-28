@@ -20,9 +20,10 @@ export class BrowserCore {
     const lease = {
       signal: controller.signal,
       isReady: id => this.client.isReady(id),
-      call: (op, payload, signal) => {
+      call: (op, payload, signal, options) => {
         if (controller.signal.aborted) return Promise.reject(controller.signal.reason)
-        return this.client.call(op, { ...payload, component: group }, AbortSignal.any([controller.signal, ...signal ? [signal] : []]))
+        const combined = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+        return this.client.call(op, { ...payload, component: group }, combined, options)
       },
       dispose: () => {
         if (this.leases.get(group) !== lease) return

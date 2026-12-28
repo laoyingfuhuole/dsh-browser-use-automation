@@ -158,6 +158,91 @@ try {
   }
   console.log('PASS: 5 s warm reuse and 3 idle exits with cold reopens, persistent login and input')
   console.log('PASS: minimized native windows, A/B/A tab selection, input, screenshot, isolated drafts, shared cookie, process reuse and review lock')
+  // Simulate an independent Cmd+N window and a tab dragged into it without
+  // activating either window or using the user's Chrome profile.
+  const owner = previous.owner
+  const host = owner.host
+  const worker = await host.native.worker()
+  const [independent, windowId] = await Promise.all([
+    host.context.waitForEvent('page', { timeout: 5000 }),
+    worker.evaluate(async () => (await chrome.windows.create({ state: 'minimized', url: 'about:blank' })).id),
+  ])
+  assert.notEqual(windowId, owner.windowId)
+  await independent.goto(url)
+  await independent.evaluate(() => { document.querySelector('#draft').value = 'personal' })
+  // Change a provisional tab between native selection and the final marker
+  // check. Closing the task must not adopt or delete the changed page.
+  let changed
+  const select = host.native.select.bind(host.native)
+  host.native.select = async (...args) => {
+    await select(...args)
+    changed = host.context.pages().find(p => p.url().startsWith('about:blank#'))
+    assert.ok(changed)
+    assert.equal(host.owners.has(changed), false)
+    await changed.goto(url)
+    await changed.evaluate(() => { document.querySelector('#draft').value = 'changed' })
+  }
+  try {
+    await assert.rejects(call('F', 'tabs', { action: 'new' }), /Page changed during Chrome startup/)
+  } finally { host.native.select = select }
+  assert.equal(await host.route(changed), undefined)
+  assert.equal(owner.pages.has(changed), false)
+  assert.equal((await call('F', 'tabs', { action: 'list' })).tabs.length, 1)
+  await call('F', 'tabs', { action: 'new' })
+  const moved = owner.active
+  await moved.page.goto(url)
+  await moved.page.evaluate(() => { document.querySelector('#draft').value = 'moved' })
+  // Delay the first observation of a popup until after a real cross-window
+  // move. Deliver the Playwright popup notification before route() finishes.
+  const observe = Promise.withResolvers()
+  const inspect = host.inspect.bind(host)
+  host.inspect = async page => { await observe.promise; return inspect(page) }
+  let popup
+  try {
+    const [page, id] = await Promise.all([
+      host.context.waitForEvent('page', { timeout: 5000 }),
+      worker.evaluate(async windowId => (await chrome.tabs.create({ windowId, active: false, url: 'about:blank' })).id, owner.windowId),
+    ])
+    popup = page
+    moved.page.emit('popup', popup)
+    assert.equal(owner.pages.has(popup), true)
+    await worker.evaluate(({ id, windowId }) => chrome.tabs.move(id, { windowId, index: -1 }), { id, windowId })
+    await popup.goto(url)
+    await popup.evaluate(() => { document.querySelector('#draft').value = 'early move' })
+  } finally {
+    host.inspect = inspect
+    observe.resolve()
+  }
+  await Promise.all(host.routing)
+  assert.equal((await host.inspect(popup)).windowId, windowId)
+  await worker.evaluate(async ({ id, windowId }) => {
+    await chrome.tabs.move(id, { windowId, index: -1 })
+  }, { id: moved.nativeId, windowId })
+  await call('F', 'close')
+  assert.equal(host.owners.has(independent), false)
+  assert.equal(host.owners.has(moved.page), false)
+  assert.equal(host.idleTimer, undefined)
+  assert.equal(await independent.inputValue('#draft'), 'personal')
+  assert.equal(await moved.page.inputValue('#draft'), 'moved')
+  assert.equal(await popup.inputValue('#draft'), 'early move')
+  assert.equal(await changed.inputValue('#draft'), 'changed')
+  assert.equal(host.owners.has(popup), false)
+  await popup.close()
+  await changed.close()
+  console.log('PASS: changed provisional page and popup moved before first observation both retain drafts')
+  const nextOwner = (await open('G')).owner
+  assert.equal(nextOwner.host, host)
+  assert.equal((await call('G', 'tabs', { action: 'list' })).tabs.length, 1)
+  await nextOwner.active.page.close()
+  await client.closing.get('G')
+  assert.equal(await independent.inputValue('#draft'), 'personal')
+  await moved.page.close()
+  assert.equal(host.closing, undefined)
+  await independent.close()
+  assert.ok(host.closing, 'closing the last independent tab should retire the host immediately')
+  await host.closing
+  assert.ok(host.closed)
+  console.log('PASS: independent minimized window and moved draft survive tool and manual close, final window exits')
 } finally {
   NativeWindows.prototype.start = start
   fixture.closeAllConnections()

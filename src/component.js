@@ -28,9 +28,12 @@ export function mountComponent(ctx, group) {
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
-    try { unregister?.() } finally {
-      try { removePrompt?.() } finally { lease.dispose() }
+    const failures = []
+    for (const dispose of [unregister, removePrompt, () => lease.dispose()]) {
+      try { dispose?.() } catch (error) { failures.push(error) }
     }
+    if (failures.length === 1) throw failures[0]
+    if (failures.length) throw new AggregateError(failures, `Failed to fully unload browser component ${group}`)
   }
   try {
     // 工具与提示都属于组件自己的 fiber；关闭组件不卸载共享浏览器或其他组件。
@@ -46,7 +49,9 @@ export function mountComponent(ctx, group) {
       removePrompt = ctx.systemPrompt.section({ name: `tool:browser-use-${group}`, order: 151, text })
     }
   } catch (error) {
-    cleanup()
+    try { cleanup() } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], `Browser component ${group} failed to load and roll back: ${String(error)}`, { cause: error })
+    }
     throw error
   }
 }

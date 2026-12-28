@@ -4,6 +4,35 @@ let nextElementRef = 0
 const EVAL_RESULT_MAX_CHARS = 1_000_000
 const READ_MAX_CHARS = 24_000
 
+// Use the same checks before a tool starts Chrome and for direct page calls.
+export function openURL(url) {
+  const parsed = typeof url === 'string' && URL.parse(url)
+  if (!parsed) throw new TypeError('open requires an absolute HTTP, HTTPS or data: URL')
+  if (!['http:', 'https:', 'data:'].includes(parsed.protocol)) throw new Error('unsupported URL protocol')
+  return url
+}
+
+export function scrollDeltas({ deltaX = 0, deltaY = 600 }) {
+  if (!Number.isInteger(deltaX) || Math.abs(deltaX) > 10_000
+    || !Number.isInteger(deltaY) || Math.abs(deltaY) > 10_000
+    || (deltaX === 0 && deltaY === 0)) {
+    throw new TypeError('scroll deltaX/deltaY must be integers within +/-10000 and cannot both be zero')
+  }
+  return { deltaX, deltaY }
+}
+
+export function waitConditions(args) {
+  const conditions = {}
+  for (const key of ['url', 'selector', 'text']) {
+    const value = args[key]
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !value.trim()) throw new TypeError(`wait ${key} must be a non-empty string`)
+    // Leading and trailing whitespace can be part of the requested text.
+    conditions[key] = value
+  }
+  return conditions
+}
+
 export function createPageActions({ id, versionOf, currentJob, cdp, send, assertLive, assertOperation, whileLive, delay, focusedFrame, evaluateFrame, beforeKeyDown, decorate = true }) {
   const refs = new Map()
   const elementRegistryKey = '__dsh_refs_' + randomBytes(16).toString('hex')
@@ -240,13 +269,7 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   }
 
   async function scroll(message) {
-    const deltaX = message.deltaX === undefined ? 0 : message.deltaX
-    const deltaY = message.deltaY === undefined ? 600 : message.deltaY
-    if (!Number.isInteger(deltaX) || Math.abs(deltaX) > 10_000
-      || !Number.isInteger(deltaY) || Math.abs(deltaY) > 10_000
-      || (deltaX === 0 && deltaY === 0)) {
-      throw new TypeError('scroll deltaX/deltaY must be integers within +/-10000 and cannot both be zero')
-    }
+    const { deltaX, deltaY } = scrollDeltas(message)
     const metrics = await cdp('Page.getLayoutMetrics')
     const width = metrics.cssVisualViewport?.clientWidth
     const height = metrics.cssVisualViewport?.clientHeight
@@ -431,10 +454,7 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   async function waitFor(args) {
     const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 10_000, 250), 30_000)
     const deadline = Date.now() + timeoutMs
-    const selector = typeof args.selector === 'string' ? args.selector : ''
-    const text = typeof args.text === 'string' ? args.text : ''
-    const url = typeof args.url === 'string' ? args.url : ''
-    if (args.selector !== undefined && !selector.trim()) throw new TypeError('wait selector must be a non-empty CSS selector')
+    const { selector, text, url = '' } = waitConditions(args)
     while (Date.now() < deadline) {
       try {
         const state = await evaluate(`(() => {
@@ -462,13 +482,13 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
   }
 
   // 轻量状态查询不重建 refs；只有 snapshot 会替换元素编号映射。
-  async function pageState() {
+  async function pageState(options) {
     return evaluate(`(() => ({
       url: location.href,
       title: document.title,
       readyState: document.readyState,
       bodyText: document.body ? document.body.innerText.slice(0, 400) : '',
-    }))()`)
+    }))()`, options)
   }
 
   async function readText(message) {
@@ -583,9 +603,9 @@ export function createPageActions({ id, versionOf, currentJob, cdp, send, assert
     return { typed: Array.from(text).length }
   }
 
-  async function evaluateResult(expression) {
+  async function evaluateResult(expression, timeout) {
     try {
-      const value = await evaluate(expression)
+      const value = await evaluate(expression, { timeout })
       const serialized = typeof value === 'string' ? value : JSON.stringify(value ?? null)
       let end = Math.min(serialized.length, EVAL_RESULT_MAX_CHARS)
       if (end > 0 && end < serialized.length

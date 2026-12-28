@@ -145,6 +145,33 @@ test('cold queries and stale tab requests never open a browser or create a profi
   await assert.rejects(call('downloads', 'files'), /disposed/)
 })
 
+test('startup keeps its original failure for callers and concurrent review even if cleanup fails', async t => {
+  const client = new PlaywrightClient({}, {})
+  client.configureComponents(['basic'])
+  const launch = Promise.withResolvers()
+  const failure = new Error('initial Chrome startup failed')
+  const secondary = new Error('cleanup also failed')
+  const host = {
+    ready: launch.promise, members: new Set(), windows: new Map(),
+    close: t.mock.fn(async () => { throw secondary }),
+  }
+  client.acquire = owner => { host.members.add(owner); return host }
+  const logged = t.mock.method(console, 'error', () => {})
+  const payload = { component: 'basic', conversationId: 'startup' }
+  const main = client.call('state', payload)
+  const ready = client.conversations.get(payload.conversationId).ready
+  const review = client.call('review', { ...payload, action: 'start' })
+  const results = Promise.all([main, ready, review].map(promise => assert.rejects(promise, error => error === failure)))
+  launch.reject(failure)
+  await results
+  assert.equal(host.close.mock.callCount(), 1)
+  assert.equal(logged.mock.callCount(), 1)
+  assert.equal(logged.mock.calls[0].arguments[1], secondary)
+  assert.equal(host.members.size, 0)
+  assert.equal(client.conversations.size, 0)
+  await client.dispose()
+})
+
 test('cancelled waits return immediately while the underlying operation settles', async () => {
   const controller = new AbortController()
   const operation = Promise.withResolvers()
@@ -152,6 +179,63 @@ test('cancelled waits return immediately while the underlying operation settles'
   controller.abort(new Error('disabled'))
   await assert.rejects(result, /disabled/)
   operation.reject(new Error('backend disconnected'))
+})
+
+test('standalone leases keep a deadline even with cancellation-only signals and a stuck backend', async t => {
+  const core = new BrowserCore({}, new PlaywrightClient({}, {}))
+  const lease = core.mount('basic')
+  const { client } = core
+  const timers = []
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const timer = new AbortController()
+    timers.push({ ms, timer })
+    return timer.signal
+  })
+  const conversation = {
+    ready: Promise.resolve(), lifetime: new AbortController(), tabs: new Map(),
+    assertAutomatable() {}, runPage: () => new Promise(() => {}),
+  }
+  client.conversations.set('chat', conversation)
+  const payload = { conversationId: 'chat' }
+  const cold = assert.rejects(lease.call('state', payload), /cold expired/)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(timers[0].ms, 90000)
+  timers[0].timer.abort(new Error('cold expired'))
+  await cold
+  conversation.context = {}
+  const warm = assert.rejects(lease.call('state', payload, new AbortController().signal), /warm expired/)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(timers[1].ms, 60000)
+  timers[1].timer.abort(new Error('warm expired'))
+  await warm
+  const unloaded = assert.rejects(lease.call('state', payload), /component disabled/)
+  lease.dispose()
+  await unloaded
+  assert.deepEqual(timers.map(t => t.ms), [90000, 60000, 60000])
+})
+
+test('a deadline before script dispatch and one after dispatch give different advice', async () => {
+  const client = new PlaywrightClient({}, {})
+  client.configureComponents(['basic'])
+  const ready = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const done = Promise.withResolvers()
+  const request = { component: 'basic', conversationId: 'chat', expression: 'slow()' }
+  client.conversations.set('chat', {
+    lifetime: new AbortController(), ready: ready.promise, assertAutomatable() {},
+    runPage(op, args, signal, job) { job.scriptStarted = true; started.resolve(); return done.promise },
+  })
+  const before = new AbortController()
+  const waiting = assert.rejects(client.call('eval', request, before.signal), /TOOL_TIMEOUT.*before this script was sent/)
+  before.abort(new DOMException('startup timed out', 'TimeoutError'))
+  await waiting
+  ready.resolve()
+  const after = new AbortController()
+  const running = assert.rejects(client.call('eval', request, after.signal), /TOOL_TIMEOUT.*after the script was sent.*Do not repeat/)
+  await started.promise
+  after.abort(new DOMException('tool timed out', 'TimeoutError'))
+  await running
+  done.resolve()
 })
 
 function pendingNavigation(settings = {}) {
@@ -167,10 +251,11 @@ function pendingNavigation(settings = {}) {
     context: () => ({ newCDPSession: async () => cdp }), url: () => 'about:blank',
     goto: (_url, options) => navigate(options), reload: navigate, goBack: navigate,
   })
-  const tab = createPage(page, { remove() {}, host: { trackFrames() {}, native: { prepareViewport() {} } } }, {
+  const conversation = { remove() {}, host: { trackFrames() {}, native: { prepareViewport() {} } } }
+  const tab = createPage(page, conversation, {
     downloads: {}, capabilities: () => ({}), settings: { options: { headless: true }, ...settings },
   })
-  return { tab, page, cdp, started: started.promise, load }
+  return { tab, page, cdp, conversation, started: started.promise, load }
 }
 
 test('a stalled minimized Windows screenshot releases the page queue without activating the window', async t => {
@@ -282,14 +367,195 @@ test('closing a tab with a cancelled navigation rejects its waiting operations',
   const { tab, page, started, load } = pendingNavigation()
   const caller = new AbortController()
   const opened = tab.run('navigate', { url: 'https://example.test/' }, caller.signal)
-  await started
+  const options = await started
   caller.abort(new Error('user cancelled'))
   await assert.rejects(opened, /user cancelled/)
   const waiting = tab.deferUntilIdle(() => assert.fail('closed page ran a queued command'), new AbortController().signal)
   page.emit('close')
+  assert.equal(options.signal.aborted, true)
   await assert.rejects(waiting, /tab closed/)
   load.reject(new Error('target closed'))
 })
+
+async function overdueNavigation(t, settings) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const fixture = pendingNavigation(settings)
+  const { tab, page, started } = fixture
+  const signal = new AbortController().signal
+  const opening = assert.rejects(tab.run('navigate', { url: 'https://example.test/' }, signal), /timed out/)
+  const options = await started
+  const frame = {}
+  page.mainFrame = () => frame
+  t.mock.timers.tick(15000)
+  await opening
+  return { ...fixture, signal, frame, options }
+}
+
+for (const committed of [true, false]) {
+  test('navigation deadline cancels writes and permits inspection ' + (committed ? 'after commit' : 'on the previous document'), async t => {
+    const { tab, page, cdp, signal, options, frame, load } = await overdueNavigation(t)
+    if (committed) page.emit('framenavigated', frame)
+    const calls = []
+    cdp.send = async (method, params) => {
+      calls.push(method)
+      if (method === 'Page.stopLoading') return {}
+      assert.equal(method, 'Runtime.evaluate')
+      return { result: { value: params.expression === 'document.readyState' ? 'complete' : { title: 'draft' } } }
+    }
+    const message = committed ? /new document may be incomplete/ : /No new document committed/
+    const waiting = assert.rejects(tab.deferUntilIdle(() => assert.fail('stale click'), signal, 'click'), message)
+    const queued = assert.rejects(tab.run('eval', { expression: 'submit()' }, signal), message)
+    t.mock.timers.tick(14999)
+    assert.deepEqual(calls, [])
+    t.mock.timers.tick(1)
+    await Promise.all([waiting, queued])
+    assert.equal(options.signal.aborted, true)
+    await assert.rejects(tab.run('key', { key: 'Enter' }, signal), /NAVIGATION_TIMEOUT/)
+    assert.deepEqual(calls, ['Page.stopLoading', 'Runtime.evaluate'])
+    assert.equal((await tab.run('state', {}, signal)).title, 'draft')
+    assert.equal(tab.busy, false)
+    load.resolve(null) // A transport ignoring abort cannot clear the next barrier.
+    assert.equal((await tab.run('eval', { expression: '1' }, signal)).ok, true)
+  })
+}
+
+test('navigation recovery is bounded even if Chrome never acknowledges stopLoading', async t => {
+  const { tab, cdp, signal, load } = await overdueNavigation(t)
+  const stop = Promise.withResolvers()
+  cdp.send = method => {
+    assert.equal(method, 'Page.stopLoading')
+    return stop.promise
+  }
+  t.mock.timers.tick(15000)
+  const state = assert.rejects(tab.run('state', {}, signal), /TAB_UNRESPONSIVE/)
+  t.mock.timers.tick(2000)
+  await state
+  assert.equal(tab.busy, false)
+  stop.resolve()
+  load.resolve()
+  await assert.rejects(tab.run('state', {}, signal), /TAB_UNRESPONSIVE/)
+})
+
+for (const cause of ['restored', 'superseded', 'review']) {
+  test('navigation recovery does not stop a ' + cause + ' page', async t => {
+    const { tab, page, cdp, signal, load, conversation } = await overdueNavigation(t, { native: cause === 'restored' })
+    let stopped = false
+    cdp.send = async () => { stopped = true }
+    if (cause === 'restored') {
+      conversation.tabs = new Map([[tab.id, tab]])
+      conversation.browserSession = { send: async () => ({ bounds: { windowState: 'normal' } }) }
+    } else if (cause === 'superseded') {
+      for (const loaderId of ['first', 'second']) cdp.emit('Page.frameStartedNavigating', { frameId: 'page-a', loaderId })
+    } else conversation.review = {}
+    t.mock.timers.tick(15000)
+    await assert.rejects(tab.run('state', {}, signal), /TAB_UNRESPONSIVE/)
+    assert.equal(stopped, false)
+    load.resolve()
+    page.emit('load')
+    await assert.rejects(tab.run('key', { key: 'Enter' }, signal), /NAVIGATION_TIMEOUT/)
+    cdp.send = async () => ({ result: { value: { title: 'finished manually' } } })
+    assert.equal((await tab.run('state', {}, signal)).title, 'finished manually')
+  })
+}
+
+for (const cause of ['execution limit', 'tool timeout', 'manual cancellation']) {
+  test(cause + ' isolates a stalled script until it settles without replaying input', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { tab, cdp } = pendingNavigation()
+    await tab.ready
+    const started = Promise.withResolvers()
+    const script = Promise.withResolvers()
+    const caller = new AbortController()
+    const signal = new AbortController().signal
+    const calls = []
+    cdp.send = async (method, params) => {
+      calls.push(method)
+      if (method === 'Page.createIsolatedWorld') {
+        assert.equal(params.frameId, 'page-a')
+        return { executionContextId: 51 }
+      }
+      if (params.expression === 'slow()') {
+        started.resolve(params)
+        return script.promise
+      }
+      if (params.contextId) {
+        assert.equal(params.contextId, 51)
+        assert.equal(params.userGesture, false)
+        assert.equal(params.awaitPromise, false)
+        assert.equal(params.timeout, 2000)
+        return { result: { value: { title: 'provisional' } } }
+      }
+      return { result: { value: { title: 'recovered' } } }
+    }
+    const timed = assert.rejects(tab.run('eval', { expression: 'slow()' }, caller.signal),
+      cause === 'execution limit' ? /SCRIPT_TIMEOUT/ : /cancelled/)
+    assert.equal((await started.promise).timeout, 30000)
+    const waiting = assert.rejects(tab.deferUntilIdle(() => assert.fail('stale click'), signal, 'click'), /QUEUE_CANCELLED/)
+    const queued = assert.rejects(tab.run('key', { key: 'Enter' }, signal), /QUEUE_CANCELLED/)
+    if (cause === 'execution limit') t.mock.timers.tick(30000)
+    else caller.abort(new DOMException('cancelled', cause === 'tool timeout' ? 'TimeoutError' : 'AbortError'))
+    await timed
+    t.mock.timers.tick(2000)
+    await Promise.all([waiting, queued])
+    assert.deepEqual(await tab.run('state', {}, signal), { title: 'provisional', scriptPending: true })
+    for (const op of ['snapshot', 'read', 'review', 'eval', 'navigate', 'click', 'type']) {
+      assert.throws(() => tab.deferUntilIdle(() => assert.fail('stalled script'), signal, op), /TAB_UNRESPONSIVE/)
+    }
+    assert.equal(tab.busy, false)
+    assert.deepEqual(calls, ['Runtime.evaluate', 'Page.createIsolatedWorld', 'Runtime.evaluate'])
+    script.resolve({ result: { value: 'late' } })
+    await new Promise(resolve => setImmediate(resolve))
+    await assert.rejects(tab.run('key', { key: 'Enter' }, signal), /SCRIPT_INTERRUPTED/)
+    assert.equal((await tab.run('state', {}, signal)).title, 'recovered')
+    assert.equal((await tab.run('eval', { expression: '1' }, signal)).ok, true)
+    t.mock.timers.tick(60000)
+    assert.equal(tab.busy, false)
+  })
+}
+
+for (const scenario of ['probe timeout', 'script ends during preview']) {
+  test(scenario + ' cannot silently restore writes on a stalled tab', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { tab, cdp, page } = pendingNavigation()
+    const signal = new AbortController().signal
+    const script = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const probing = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    const probeTimer = new AbortController()
+    t.mock.method(AbortSignal, 'timeout', ms => {
+      assert.equal(ms, 2000)
+      return probeTimer.signal
+    })
+    await tab.ready
+    cdp.send = async (method, params) => {
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 5 }
+      if (params.expression === 'slow()') { started.resolve(); return script.promise }
+      if (params.contextId === 5) { probing.resolve(); return response.promise }
+      return { result: { value: { title: 'new state' } } }
+    }
+    const timed = assert.rejects(tab.run('eval', { expression: 'slow()' }, signal), /SCRIPT_TIMEOUT/)
+    await started.promise
+    t.mock.timers.tick(30000)
+    await timed
+    t.mock.timers.tick(2000)
+    const preview = tab.run('state', {}, signal)
+    await probing.promise
+    if (scenario === 'probe timeout') {
+      probeTimer.abort()
+      await assert.rejects(preview, /TAB_UNRESPONSIVE/)
+      assert.equal(tab.busy, false)
+      await assert.rejects(tab.run('navigate', {}, signal), /TAB_UNRESPONSIVE/)
+    }
+    script.resolve({ result: { value: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    response.resolve({ result: { value: { title: 'possibly stale' } } })
+    if (scenario !== 'probe timeout') assert.equal((await preview).scriptPending, true)
+    await assert.rejects(tab.run('key', { key: 'Enter' }, signal), /SCRIPT_INTERRUPTED/)
+    assert.equal((await tab.run('state', {}, signal)).title, 'new state')
+    page.emit('close')
+  })
+}
 
 test('a cancelled evaluation defers its next operation until the original script settles', async () => {
   const { tab, cdp } = pendingNavigation()

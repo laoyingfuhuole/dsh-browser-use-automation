@@ -25,6 +25,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { openURL, scrollDeltas, waitConditions } from './page-actions.js'
 
 const ELEMENT_SCHEMA = {
   type: 'object',
@@ -101,6 +102,25 @@ function screenshotDirectory(config) {
 export function registerTools(ctx, client, config = {}, options = {}) {
   const allowed = options.names ? new Set(options.names) : undefined
   const disposers = []
+  // Drain the stack once, even if a disposer re-enters cleanup. A broken
+  // registration must not prevent the rest of the group from unloading.
+  function unregisterTools(registrationError) {
+    const failures = []
+    for (const { name, dispose } of disposers.splice(0).reverse()) {
+      try { dispose() } catch (cause) {
+        failures.push(new Error(`could not unregister ${name}`, { cause }))
+      }
+    }
+    if (failures.length) {
+      const details = failures.map(error => error.message).join(', ')
+      if (registrationError) {
+        throw new AggregateError([registrationError, ...failures], `${registrationError.message}. Rollback failed: ${details}`,
+          { cause: registrationError.cause })
+      }
+      throw new AggregateError(failures, `dsh-browser-use-automation: ${details}`)
+    }
+    if (registrationError) throw registrationError
+  }
   // DSH 的 exec.agent.id 是可信的稳定会话 ID，不能从模型参数中选窗口。
   // trim() 仅校验空白，不改写 ID；同一个 host 按会话分别管理窗口。
   const call = (op, payload, exec) => {
@@ -108,7 +128,8 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     if (typeof conversationId !== 'string' || conversationId.trim().length === 0) {
       throw new TypeError('dsh-browser-use-automation: exec.agent.id must be a non-blank string to route browser tools.')
     }
-    return client.call(op, { ...exec.tabId !== undefined ? { tabId: exec.tabId } : {}, ...payload, conversationId }, exec.signal)
+    return client.call(op, { ...exec.tabId !== undefined ? { tabId: exec.tabId } : {}, ...payload, conversationId },
+      exec.signal, { hasDeadline: Boolean(options.signal) })
   }
 
   function pageTool(definition) {
@@ -139,13 +160,12 @@ export function registerTools(ctx, client, config = {}, options = {}) {
         },
       } : definition
       const dispose = ctx.tools.register(wrapped)
-      if (typeof dispose === 'function') disposers.push(dispose)
+      if (typeof dispose === 'function') disposers.push({ name: definition.name, dispose })
     } catch (error) {
       // 不能只记录警告后继续，否则插件看似加载成功，实际上却缺少工具。
       // cause 保留原始异常，消息补充工具名；抛错会立即中断后续注册。
       // 使用官方 register 返回的 disposer 回滚本组，避免某组加载失败却遗留部分工具。
-      for (const dispose of disposers.splice(0).reverse()) dispose()
-      throw new Error(`dsh-browser-use-automation: could not register ${definition.name} (${String(error)})`, { cause: error })
+      unregisterTools(new Error(`dsh-browser-use-automation: could not register ${definition.name} (${String(error)})`, { cause: error }))
     }
   }
 
@@ -240,15 +260,15 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_open',
-    description: 'Open an http(s) URL in this conversation’s browser window and return the resulting snapshot. This navigates the target tab and preserves the other tabs. Use the returned element refs with browser_use_click and browser_use_type.',
+    description: 'Open an HTTP, HTTPS or data: URL in the target tab and return a snapshot. Other tabs are preserved. Use the returned refs with browser_use_click and browser_use_type. Human review requires HTTP or HTTPS.',
     parameters: {
-      url: { type: 'string', required: true, description: 'The http(s) URL to open.' },
+      url: { type: 'string', required: true, description: 'Absolute URL using http:, https: or data:.' },
     },
     output: snapshotOutput(),
     timeoutMs: 60_000,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      return call('navigate', { url: args.url }, exec)
+      return call('navigate', { url: openURL(args.url) }, exec)
     },
   }))
 
@@ -329,7 +349,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_scroll',
-    description: 'Dispatch a real CDP mouse-wheel event in this conversation’s background page. Positive deltaY scrolls down; negative scrolls up. Default is 600 CSS pixels at the viewport centre. Coordinates are viewport CSS pixels; this does not read the page or claim that lazy-loaded content has finished updating. Use browser_use_read or browser_use_wait to inspect the result.',
+    description: 'Send a mouse-wheel event in viewport CSS pixels. Positive deltaY scrolls down and negative scrolls up. Defaults to 600 pixels down at the viewport centre. deltaX and deltaY cannot both be zero. For horizontal scrolling set deltaY to 0 and supply a nonzero deltaX. Use browser_use_read or browser_use_wait to check the result.',
     parameters: {
       deltaY: { type: 'number', description: 'Optional vertical wheel movement, integer from -10000 to 10000. Defaults to 600.' },
       deltaX: { type: 'number', description: 'Optional horizontal wheel movement, integer from -10000 to 10000. Defaults to 0.' },
@@ -357,8 +377,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       return call('scroll', {
-        ...args.deltaY !== undefined ? { deltaY: args.deltaY } : {},
-        ...args.deltaX !== undefined ? { deltaX: args.deltaX } : {},
+        ...scrollDeltas(args),
         ...args.x !== undefined ? { x: args.x } : {},
         ...args.y !== undefined ? { y: args.y } : {},
       }, exec)
@@ -650,11 +669,11 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_wait',
-    description: 'Wait until the page is loaded and an optional URL prefix, CSS selector, or body text is present. Invalid CSS selectors raise an error. Valid conditions that time out return ready=false.',
+    description: 'Wait for page load and all supplied conditions. Omit all conditions to wait only for load. Empty or whitespace-only conditions and invalid CSS selectors raise an error. Valid conditions that time out return ready=false.',
     parameters: {
-      url: { type: 'string', description: 'URL prefix that must match.' },
-      selector: { type: 'string', description: 'CSS selector that must exist.' },
-      text: { type: 'string', description: 'Text that must appear in the body.' },
+      url: { type: 'string', description: 'Non-empty URL prefix that must match.' },
+      selector: { type: 'string', description: 'Non-empty CSS selector that must match an element.' },
+      text: { type: 'string', description: 'Non-empty text that must appear in the body.' },
       timeoutMs: { type: 'number', description: 'Maximum wait in ms (default 10000, max 30000).' },
     },
     output: {
@@ -671,12 +690,8 @@ export function registerTools(ctx, client, config = {}, options = {}) {
     timeoutMs: 35_000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
-      // 对象展开 ... 只复制类型正确的可选字段；默认等待时间及上限由 host 处理。
-      // wait 与 assert 不同：没有额外条件仍可等待页面加载，不应套用断言的非空限制。
       return call('wait', {
-        ...typeof args.url === 'string' ? { url: args.url } : {},
-        ...typeof args.selector === 'string' ? { selector: args.selector } : {},
-        ...typeof args.text === 'string' ? { text: args.text } : {},
+        ...waitConditions(args),
         ...typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {},
       }, exec)
     },
@@ -733,7 +748,7 @@ export function registerTools(ctx, client, config = {}, options = {}) {
 
   register(pageTool({
     name: 'browser_use_state',
-    description: 'Read the current URL, title, document readyState and the first 400 characters of visible text. A cheap orientation check before a full snapshot.',
+    description: 'Read the current URL, title, document readyState and the first 400 characters of visible text. If scriptPending is true, this is a read-only preview. Do not repeat the script or act on this tab. Use a different tab or wait for the script to finish and check state again.',
     parameters: {},
     output: {
       schema: {
@@ -744,11 +759,13 @@ export function registerTools(ctx, client, config = {}, options = {}) {
           title: { type: 'string', required: true },
           readyState: { type: 'string', required: true },
           bodyText: { type: 'string', required: true },
+          scriptPending: { type: 'boolean' },
         },
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `${value.url}\n${value.title}\n${value.readyState}\n\n${value.bodyText}`,
+        text: (value.scriptPending ? 'SCRIPT_PENDING: Read-only preview. The page can still change. Do not repeat the script. Use a different tab or wait and check state again.\n' : '') +
+          `${value.url}\n${value.title}\n${value.readyState}\n\n${value.bodyText}`,
       }],
     },
     timeoutMs: 30_000,
@@ -864,5 +881,5 @@ export function registerTools(ctx, client, config = {}, options = {}) {
       return call('close', {}, exec)
     },
   }))
-  return () => { for (const dispose of disposers.splice(0).reverse()) dispose() }
+  return () => unregisterTools()
 }

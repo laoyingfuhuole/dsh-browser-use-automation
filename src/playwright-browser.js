@@ -49,8 +49,11 @@ export class BrowserHost {
     this.members = new Set()
     this.windows = new Map()
     this.owners = new WeakMap()
+    this.detached = new WeakSet()
     this.pageInfo = new WeakMap()
     this.routing = new Set()
+    this.opening = new Set()
+    this.abandoned = new Map()
     this.frames = new Map()
     this.creating = Promise.resolve()
     this.ready = Promise.resolve(previousClose).then(() => this.start(profileKey))
@@ -62,6 +65,8 @@ export class BrowserHost {
     const { chromium } = await import('playwright-core')
     const context = await launchSystemBrowser(chromium, this.client.settings, profileKey)
     this.context = context
+    // Only the launcher's initial blank tab is ours. Native starts with no window.
+    if (!this.client.settings.native) this.initialPage = context.pages().find(page => page.url() === 'about:blank')
     context.once('close', () => {
       this.cancelIdle()
       this.closed = true
@@ -87,17 +92,11 @@ export class BrowserHost {
     }
     this.downloads = await this.client.downloads.attach(this.session,
       frameId => this.owners.get(this.frames.get(frameId))?.id, () => this.client.groups.has('files'))
+    for (const page of context.pages()) this.watchPage(page)
     context.on('page', page => {
-      // A person can open a new window from the Dock while the host is idle.
-      // Never close that window just because the last automation timer expires.
-      if (this.idleTimer) this.cancelIdle()
-      if (this.client.settings.idleMs && !this.members.size) {
-        page.once('close', () => {
-          if (!this.closed && !this.closing && !this.members.size && !context.pages().length) {
-            void this.close().catch(() => {})
-          }
-        })
-      }
+      this.watchPage(page)
+      // A marked page is adopted explicitly after its creation is verified.
+      if (this.handleMarker(page)) return
       const pending = this.route(page).catch(() => {})
       this.routing.add(pending)
       pending.finally(() => this.routing.delete(pending))
@@ -114,8 +113,22 @@ export class BrowserHost {
       })
     }
     await context.addInitScript(installPageUI, !options.headless)
-    this.initialPage = context.pages().find(page => page.url() === 'about:blank')
-    if (this.initialPage) await this.initialPage.evaluate(installPageUI, !options.headless)
+    if (this.initialPage?.url() === 'about:blank') await this.initialPage.evaluate(installPageUI, !options.headless)
+  }
+
+  watchPage(page) {
+    // An independent window can predate the last conversation's release, or
+    // appear during warm reuse. Its last tab must be able to retire the host.
+    this.cancelIdle()
+    page.once('close', () => {
+      if (!this.members.size) void this.retireIfEmpty().catch(() => {})
+    })
+  }
+
+  async retireIfEmpty(grace = 0) {
+    if (this.closed || this.closing || this.members.size || this.context.pages().length) return
+    if (grace) this.park(grace)
+    else await this.close()
   }
 
   inspect(page) {
@@ -135,20 +148,83 @@ export class BrowserHost {
   }
 
   async route(page) {
+    if (this.detached.has(page)) return
     const { windowId } = await this.inspect(page)
     // A site may request a popup window of its own. The opener retains ownership.
     const opener = await page.opener()
     const owner = this.owners.get(page) ?? this.owners.get(opener) ?? this.windows.get(windowId)
-    if (!page.isClosed() && owner && !owner.lifetime.signal.aborted) {
+    if (!page.isClosed() && !this.detached.has(page) && owner && !owner.lifetime.signal.aborted) {
       owner.adopt(page)
       return owner
     }
+  }
+
+  async inOriginalWindow(page, expectedWindowId) {
+    // Both the first observation and a fresh lookup must agree with the
+    // task's window. A moved tab keeps its target ID.
+    try {
+      const { targetId, windowId } = await this.inspect(page)
+      if (!Number.isInteger(expectedWindowId) || windowId !== expectedWindowId) return false
+      const current = await this.session.send('Browser.getWindowForTarget', { targetId })
+      return current.windowId === expectedWindowId
+    } catch { return false }
   }
 
   createInOrder(operation) {
     const result = this.creating.then(operation)
     this.creating = result.catch(() => {})
     return result
+  }
+
+  handleMarker(page) {
+    const url = page.url()
+    if (!this.opening.has(url) && !this.abandoned.has(url)) return false
+    // Bindings and popup callbacks can arrive while selection is provisional.
+    this.detached.add(page)
+    if (this.opening.has(url)) return true
+    const windowId = this.abandoned.get(url)
+    this.abandoned.delete(url)
+    void this.closeMarkedPage(page, url, windowId).catch(() => {})
+    return true
+  }
+
+  async closeMarkedPage(page, url, windowId) {
+    if (page.url() !== url) return
+    if (windowId !== undefined && !await this.inOriginalWindow(page, windowId)) return
+    if (page.url() === url) await page.close()
+  }
+
+  // Correlate both halves of creation, including a page event arriving after
+  // a timeout. Never sweep unrelated about:blank pages or a navigated draft.
+  async createMarkedPage(create, verify, timeout = 5000, windowId) {
+    const url = 'about:blank#' + randomUUID()
+    this.opening.add(url)
+    let page
+    try {
+      const arrival = this.context.waitForEvent('page', { predicate: p => p.url() === url, timeout })
+      const [opened, result] = await Promise.all([arrival, create(url)])
+      page = opened
+      await verify(page, result, url)
+      await page.evaluate(marker => {
+        if (location.href !== marker) throw new Error('Page changed during Chrome startup')
+        history.replaceState(null, '', 'about:blank')
+      }, url)
+      this.detached.delete(page)
+      return page
+    } catch (error) {
+      page ??= this.context.pages().find(p => p.url() === url)
+      if (page) {
+        this.detached.add(page)
+        await this.closeMarkedPage(page, url, windowId).catch(() => {})
+      } else {
+        // Bound memory even if the browser never created the requested tab.
+        if (this.abandoned.size >= 64) this.abandoned.delete(this.abandoned.keys().next().value)
+        this.abandoned.set(url, windowId)
+      }
+      throw error
+    } finally {
+      this.opening.delete(url)
+    }
   }
 
   openWindow(owner) {
@@ -160,17 +236,13 @@ export class BrowserHost {
     this.initialPage = undefined
     if (this.client.settings.directMinimize) {
       page = await this.native.createMinimizedWindow()
-    } else if (!page || page.isClosed()) {
-      const created = this.session.send('Target.createTarget', {
-        url: 'about:blank', newWindow: true,
+    } else if (!page || page.isClosed() || page.url() !== 'about:blank') {
+      page = await this.createMarkedPage(url => this.session.send('Target.createTarget', {
+        url, newWindow: true,
         ...this.native ? { windowState: 'minimized', focus: false, background: true } : {},
-      })
-      const arrival = this.context.waitForEvent('page', { timeout: 10000, predicate: async candidate => {
-        const info = await this.inspect(candidate).catch(() => null)
-        return info?.targetId === (await created).targetId
-      } })
-      const [opened] = await Promise.all([arrival, created])
-      page = opened
+      }), async (candidate, created) => {
+        if ((await this.inspect(candidate)).targetId !== created.targetId) throw new Error('Browser window identity changed')
+      }, 10000)
     }
     const { windowId } = await this.inspect(page)
     this.windows.delete(owner.windowId)
@@ -188,7 +260,9 @@ export class BrowserHost {
       if (this.members.size !== 1 || !this.context.pages().every(page => owner.pages.has(page))) return
       const page = await this.context.newPage()
       if (!signal.aborted && (await this.inspect(page)).windowId === owner.windowId) return page
-      await page.close()
+      if (this.client.settings.options.headless || await this.inOriginalWindow(page, owner.windowId)) {
+        if (page.url() === 'about:blank') await page.close()
+      }
       signal.throwIfAborted()
     })
     if (native) return native
@@ -207,20 +281,10 @@ export class BrowserHost {
       if (replacingLast) return this.openWindow(owner)
       throw new Error('Resolve the pending browser request before creating a tab in this window')
     }
-    const marker = 'about:blank#' + randomUUID()
-    const arrival = this.context.waitForEvent('page', {
-      predicate: page => page.url() === marker, timeout: 5000,
-    })
-    const [page] = await Promise.all([arrival, source.openBlank(marker, signal)])
-    try {
+    return this.createMarkedPage(marker => source.openBlank(marker, signal), async page => {
       signal.throwIfAborted()
       if ((await this.inspect(page)).windowId !== owner.windowId) throw new Error('Chrome opened the tab outside its conversation window')
-      await page.evaluate(() => history.replaceState(null, '', 'about:blank'))
-      return page
-    } catch (error) {
-      await page.close().catch(() => {})
-      throw error
-    }
+    }, 5000, owner.windowId)
   }
 
   async trackFrames(page, session) {
@@ -269,7 +333,7 @@ export class BrowserHost {
     this.cancelIdle()
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (!this.members.size && !this.closed && !this.context.pages().length) void this.close().catch(() => {})
+      void this.retireIfEmpty().catch(() => {})
     }, ms)
     this.idleTimer.unref()
   }

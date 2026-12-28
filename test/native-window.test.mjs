@@ -243,7 +243,9 @@ function windowFixture({ focused = false, actualId = 7, changed = false } = {}) 
     evaluate: (fn, value) => runInNewContext('(' + fn.toString() + ')(value)', { chrome: { windows }, value }),
   }
   const context = { serviceWorkers: () => [worker], waitForEvent: async () => page }
-  const native = new NativeWindows({ context, inspect: async () => ({ windowId: actualId }) })
+  const native = new NativeWindows(Object.assign(Object.create(BrowserHost.prototype), {
+    context, opening: new Set(), abandoned: new Map(), detached: new WeakSet(), inspect: async () => ({ windowId: actualId }),
+  }))
   native.url = worker.url()
   return { page, native, requests }
 }
@@ -280,7 +282,7 @@ test('Chrome startup never clears or closes a page changed during the final chec
 function parkedHost() {
   const counts = { disposed: 0, closed: 0 }
   const host = Object.assign(Object.create(BrowserHost.prototype), {
-    members: new Set(), ready: Promise.resolve(), native: { async dispose() { counts.disposed++ } },
+    members: new Set(), detached: new WeakSet(), ready: Promise.resolve(), native: { async dispose() { counts.disposed++ } },
     context: { pages: () => [], async close() { counts.closed++ } }, onClosed() {},
   })
   return { host, counts }
@@ -316,5 +318,182 @@ test('only an empty browser with no active conversations expires', async t => {
     t.mock.timers.tick(1001)
     await host.closing
     assert.equal(counts.closed, Number(change === 'none'))
+  }
+})
+
+test('independent windows opened during a task or during grace retire only on last close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const duringTask of [false, true]) {
+    const { host, counts } = parkedHost()
+    const pages = new Set()
+    host.context.pages = () => [...pages]
+    if (duringTask) host.members.add('task')
+    else host.park(100)
+    const open = () => {
+      const page = new EventEmitter()
+      pages.add(page)
+      host.watchPage(page)
+      return () => { pages.delete(page); page.emit('close') }
+    }
+    const closeFirst = open()
+    const closeLast = open()
+    host.members.clear()
+    await host.retireIfEmpty(100)
+    t.mock.timers.tick(500)
+    assert.equal(host.idleTimer, undefined)
+    closeFirst()
+    assert.equal(host.closing, undefined)
+    closeLast()
+    await host.closing
+    assert.equal(counts.closed, 1)
+  }
+})
+
+test('a released task keeps its grace period despite the final page close event', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { host, counts } = parkedHost()
+  const page = new EventEmitter()
+  host.members.add('task')
+  host.watchPage(page)
+  page.emit('close')
+  host.members.clear()
+  await host.retireIfEmpty(100)
+  t.mock.timers.tick(99)
+  assert.equal(host.closing, undefined)
+  t.mock.timers.tick(1)
+  await host.closing
+  assert.equal(counts.closed, 1)
+})
+
+test('only an exact, unclaimed creation marker is cleaned up after timeout', async () => {
+  const { host } = parkedHost()
+  host.opening = new Set()
+  host.abandoned = new Map()
+  const closed = []
+  const page = url => ({ url: () => url, close: async () => { closed.push(url) } })
+  const blank = page('about:blank')
+  host.context.waitForEvent = async () => { throw new Error('late') }
+  let marker
+  await assert.rejects(host.createMarkedPage(url => { marker = url }, assert.fail), /late/)
+  assert.equal(host.handleMarker(blank), false)
+  assert.equal(host.handleMarker(page(marker + 'other')), false)
+  assert.equal(host.handleMarker(page('https://example.org/draft')), false)
+  assert.equal(host.handleMarker(page(marker)), true)
+  assert.equal(host.handleMarker(page(marker)), false)
+  assert.deepEqual(closed, [marker])
+  assert.equal(host.opening.size, 0)
+  assert.equal(host.abandoned.size, 0)
+})
+
+test('failure after page arrival only closes a still-marked blank page', async () => {
+  const { host } = parkedHost()
+  host.opening = new Set()
+  host.abandoned = new Map()
+  let marker
+  let closed = 0
+  const page = { url: () => marker, close: async () => { closed++ } }
+  host.context.waitForEvent = async () => page
+  host.context.pages = () => [page]
+  await assert.rejects(host.createMarkedPage(async url => {
+    marker = url
+    assert.ok(host.handleMarker(page))
+    throw new Error('creation failed')
+  }, assert.fail), /creation failed/)
+  assert.equal(closed, 1)
+  await assert.rejects(host.createMarkedPage(url => { marker = url }, async () => {
+    marker = 'https://example.org/draft'
+    throw new Error('navigation')
+  }), /navigation/)
+  assert.equal(closed, 1)
+})
+
+test('closing a tab needs a fresh match with its original browser window', async () => {
+  const { host } = parkedHost()
+  const page = {}
+  host.inspect = async () => ({ targetId: 'draft', windowId: 12 })
+  let current = 12
+  host.session = { async send(method, { targetId }) {
+    assert.equal(method, 'Browser.getWindowForTarget')
+    assert.equal(targetId, 'draft')
+    if (!current) throw new Error('missing window')
+    return { windowId: current }
+  } }
+  assert.ok(await host.inOriginalWindow(page, 12))
+  // The first observation was already too late. A matching second lookup
+  // cannot prove that the tab still belongs to the task's window (7).
+  assert.equal(await host.inOriginalWindow(page, 7), false)
+  assert.equal(await host.inOriginalWindow(page, undefined), false)
+  current = 24
+  assert.equal(await host.inOriginalWindow(page, 12), false)
+  current = undefined
+  assert.equal(await host.inOriginalWindow(page, 12), false)
+})
+
+test('a late marked tab must still be blank and in the requested window at cleanup', async () => {
+  for (const change of ['none', 'moved', 'navigated']) {
+    const { host } = parkedHost()
+    host.opening = new Set()
+    host.abandoned = new Map()
+    let url
+    let closed = 0
+    const page = { url: () => url, close: async () => { closed++ } }
+    host.context.waitForEvent = async () => { throw new Error('missing event') }
+    await assert.rejects(host.createMarkedPage(marker => { url = marker }, assert.fail, 100, 7), /missing event/)
+    host.inspect = async () => ({ targetId: 'late', windowId: 7 })
+    host.session = { send: async () => {
+      if (change === 'navigated') url = 'https://example.test/draft'
+      return { windowId: change === 'moved' ? 8 : 7 }
+    } }
+    assert.equal(host.handleMarker(page), true)
+    await tick()
+    assert.equal(closed, Number(change === 'none'))
+    assert.equal(host.detached.has(page), true)
+    assert.equal(await host.route(page), undefined)
+  }
+})
+
+test('native tab adoption waits for the final marker and rolls back attachment failures', async () => {
+  for (const change of ['navigate', 'attachment error', 'late navigation', 'none']) {
+    const { owner } = mockWindow()
+    const { host } = parkedHost()
+    const native = new NativeWindows(host)
+    let url, adopted = 0, detached = 0
+    const page = {
+      url: () => url, isClosed: () => false,
+      evaluate: async (_, marker) => {
+        assert.equal(adopted, 0)
+        if (url !== marker) throw new Error('Page changed during Chrome startup')
+        url = 'about:blank'
+      },
+    }
+    host.opening = new Set()
+    host.abandoned = new Map()
+    host.context.waitForEvent = async () => page
+    host.inspect = async () => ({ targetId: 'tab', windowId: 7 })
+    native.worker = async () => ({ evaluate: async (_, data) => {
+      url = data.url
+      host.handleMarker(page)
+      return 42
+    } })
+    native.select = async (_, tab) => {
+      assert.equal(tab.nativeId, 42)
+      assert.equal(adopted, 0)
+      assert.equal(await host.route(page), undefined)
+      if (change === 'navigate') url = 'https://example.test/draft'
+    }
+    owner.adopt = () => {
+      adopted++
+      assert.equal(url, 'about:blank')
+      if (change === 'late navigation') url = 'https://example.test/late'
+      return {
+        ready: change === 'attachment error' ? Promise.reject(new Error(change)) : Promise.resolve(),
+        relinquish: () => detached++,
+      }
+    }
+    if (change === 'none') assert.equal(await native.newTab(owner, signal), page)
+    else await assert.rejects(native.newTab(owner, signal), /Page changed|attachment error/)
+    assert.equal(adopted, Number(change !== 'navigate'))
+    assert.equal(detached, Number(change === 'attachment error' || change === 'late navigation'))
+    assert.equal(host.detached.has(page), change !== 'none')
   }
 })
